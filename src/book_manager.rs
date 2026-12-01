@@ -103,11 +103,11 @@ impl BookManager {
         self.current_state().is_calibre_mode()
     }
 
-    pub fn navigate_to(&mut self, new_dir: &str) {
+    pub fn navigate_to(&mut self, destination: &str) {
         self.states
-            .entry(new_dir.to_string())
-            .or_insert_with(|| DirectoryState::new_with_directory(new_dir));
-        self.scan_directory = new_dir.to_string();
+            .entry(destination.to_string())
+            .or_insert_with(|| DirectoryState::new_with_directory(destination));
+        self.scan_directory = destination.to_string();
     }
 
     #[cfg(test)]
@@ -541,6 +541,16 @@ impl BookManager {
     /// the scan's own rules are applied to `path` instead of waiting for it.
     pub fn contains_book(&self, path: &str) -> bool {
         self.current_state().contains_book(path)
+    }
+
+    pub fn is_within_current_library(&self, path: &str) -> bool {
+        let lib_path = Path::new(self.root_directory.as_str());
+        let path = Path::new(path);
+
+        match (std::path::absolute(lib_path), std::path::absolute(path)) {
+            (Ok(lib_path), Ok(path)) => path.exists() && path.starts_with(lib_path),
+            _ => false,
+        }
     }
 
     /// Get the format of a book by path
