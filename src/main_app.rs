@@ -7513,6 +7513,13 @@ impl App {
 
     #[cfg(feature = "pdf")]
     fn toggle_pdf_watching(&mut self) {
+        if let Some(service) = self.pdf_service.as_ref() {
+            self.set_pdf_watching(!service.is_watching());
+        }
+    }
+
+    #[cfg(feature = "pdf")]
+    pub fn set_pdf_watching(&mut self, watching: bool) {
         let Some(service) = self.pdf_service.as_mut() else {
             return;
         };
@@ -7525,7 +7532,7 @@ impl App {
             return;
         }
 
-        if service.is_watching() {
+        if !watching {
             service.disable_watching();
             pdf_reader.watching = false;
             pdf_reader.set_hud_message(
