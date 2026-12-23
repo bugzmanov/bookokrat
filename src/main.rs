@@ -1,6 +1,8 @@
 use std::{fs::OpenOptions, io::stdout, path::Path, path::PathBuf};
 
 use anyhow::Result;
+#[cfg(feature = "pdf")]
+use clap::CommandFactory;
 use clap::Parser;
 use crossterm::{
     event::EnableMouseCapture,
@@ -155,6 +157,22 @@ fn main() -> Result<()> {
     panic_handler::initialize_panic_handler();
 
     let args = cli::Cli::parse();
+
+    #[cfg(feature = "pdf")]
+    if args.watch
+        && !args.file.as_deref().is_some_and(|path| {
+            !piped_input::is_stream_arg(path)
+                && bookokrat::book_manager::BookManager::detect_format(path)
+                    == Some(bookokrat::book_manager::BookFormat::Pdf)
+        })
+    {
+        cli::Cli::command()
+            .error(
+                clap::error::ErrorKind::InvalidValue,
+                "--watch requires a PDF file path",
+            )
+            .exit();
+    }
 
     // Print defaults and exit — no TUI setup needed.
     if args.print_default_keybindings {
@@ -517,6 +535,10 @@ fn main() -> Result<()> {
             let shown = args.file.as_deref().map_or(path, piped_input::describe);
             eprintln!("Error: failed to open {shown}: {err}");
             std::process::exit(1);
+        }
+        #[cfg(feature = "pdf")]
+        if args.watch {
+            app.set_pdf_watching(true);
         }
     }
     #[cfg(feature = "pdf")]

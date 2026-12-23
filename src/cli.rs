@@ -37,6 +37,14 @@ pub struct Cli {
     #[arg(long)]
     pub test_mode: bool,
 
+    /// Watch the opened PDF and reload it when it changes
+    #[cfg(feature = "pdf")]
+    #[arg(long, requires = "file", conflicts_with_all = [
+        "no_images", "continue_reading", "synctex_forward",
+        "print_default_keybindings", "print_default_keybindings_grouped"
+    ])]
+    pub watch: bool,
+
     /// SyncTeX forward search: send LINE:COLUMN:FILE to a running instance
     #[cfg(feature = "pdf")]
     #[arg(long)]
