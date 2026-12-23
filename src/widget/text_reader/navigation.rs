@@ -272,9 +272,19 @@ impl crate::markdown_text_reader::MarkdownTextReader {
         (self.dual.page_height / 2).max(1) as isize
     }
 
-    /// A full-screen motion advances one spread, including its separator.
-    fn dual_full_step(&self) -> isize {
-        self.dual.stride as isize
+    /// Turn to the start of the next spread, or back to the start of the
+    /// current (if partway through it) or previous one.
+    pub(super) fn dual_turn_page(&mut self, forward: bool) {
+        let stride = self.dual.stride.max(1);
+        let spread = self.dual.vtop / stride;
+        let target = if forward {
+            spread + 1
+        } else if !self.dual.vtop.is_multiple_of(stride) {
+            spread
+        } else {
+            spread.saturating_sub(1)
+        };
+        self.dual_scroll((target * stride) as isize - self.dual.vtop as isize);
     }
 
     pub fn scroll_up(&mut self) {
@@ -366,7 +376,7 @@ impl crate::markdown_text_reader::MarkdownTextReader {
 
     pub fn scroll_full_screen_up(&mut self, screen_height: usize) {
         if self.dual.active {
-            self.dual_scroll(-self.dual_full_step());
+            self.dual_turn_page(false);
             return;
         }
         let scroll_amount = screen_height.saturating_sub(1);
@@ -386,7 +396,7 @@ impl crate::markdown_text_reader::MarkdownTextReader {
 
     pub fn scroll_full_screen_down(&mut self, screen_height: usize) {
         if self.dual.active {
-            self.dual_scroll(self.dual_full_step());
+            self.dual_turn_page(true);
             return;
         }
         let old_offset = self.scroll_offset;

@@ -8452,3 +8452,342 @@ fn test_lookup_popup_svg() {
         "test_lookup_popup_svg",
     );
 }
+
+/// Two-column reader over a book of numbered lines, optionally with an image
+/// whose placeholder starts at rendered line `image_at`.
+struct DualPaging {
+    app: App,
+    terminal: AnnotationTerminal,
+    page_height: usize,
+    _dirs: (TempDir, TempDir),
+}
+
+const DUAL_IMAGE_HEIGHT: usize = 15;
+
+impl DualPaging {
+    /// Body rows per column in a 100x30 zen-mode terminal.
+    const PAGE_HEIGHT: usize = 27;
+    /// Screen row of the first body line.
+    const BODY_TOP: usize = 2;
+
+    fn new(image_at: Option<usize>) -> Self {
+        Self::with_page_height(image_at, Self::PAGE_HEIGHT)
+    }
+
+    fn with_page_height(image_at: Option<usize>, page_height: usize) -> Self {
+        let numbered = |range: std::ops::Range<usize>| {
+            let lines: Vec<_> = range.map(|n| format!("L{n:04}")).collect();
+            format!("<pre>{}</pre>", lines.join("\n"))
+        };
+        let body = match image_at {
+            // The heading takes two lines, and two blank ones precede the image.
+            Some(line) => format!(
+                "{}<p><img src=\"figure.png\"/></p>{}",
+                numbered(0..line - 4),
+                numbered(1000..1300)
+            ),
+            None => numbered(0..400),
+        };
+        let books = TempDir::new().unwrap();
+        let comments = TempDir::new().unwrap();
+        std::fs::write(
+            books.path().join("paging.html"),
+            format!("<html><head><title>Paging</title></head><body>{body}</body></html>"),
+        )
+        .unwrap();
+        let mut app = App::new_with_config_and_settings(
+            Some(books.path().to_str().unwrap()),
+            Some("/dev/null"),
+            false,
+            Some(comments.path()),
+            None,
+            RuntimeSettings::in_memory(Settings {
+                epub_column_mode: bookokrat::settings::EpubColumnMode::Dual,
+                ..Settings::default()
+            }),
+        );
+        open_test_book(&mut app, "paging.html");
+        app.set_zen_mode(true);
+
+        let mut paging = Self {
+            app,
+            terminal: create_test_terminal(100, page_height as u16 + 3),
+            page_height,
+            _dirs: (books, comments),
+        };
+        paging.draw();
+        paging.draw();
+        if let Some(line) = image_at {
+            let image_lines: Vec<_> = paging
+                .app
+                .testing_rendered_lines()
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    matches!(
+                        l.line_type,
+                        bookokrat::markdown_text_reader::LineType::ImagePlaceholder { .. }
+                    )
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                image_lines,
+                (line..line + DUAL_IMAGE_HEIGHT).collect::<Vec<_>>(),
+                "image must sit exactly where the scenario needs it"
+            );
+        }
+        paging.assert_whole_spread(0, "setup");
+        paging
+    }
+
+    fn draw(&mut self) {
+        let app = &mut self.app;
+        self.terminal
+            .draw(|f| app.draw(f, &create_test_fps_counter()))
+            .unwrap();
+    }
+
+    fn keys(&mut self, key: char, times: usize) {
+        for _ in 0..times {
+            self.app.press_key(crossterm::event::KeyCode::Char(key));
+            self.draw();
+        }
+    }
+
+    fn page(&mut self, key: crossterm::event::KeyCode) {
+        self.app.press_key(key);
+        self.draw();
+    }
+
+    fn save(&self, name: &str) {
+        std::fs::create_dir_all("tests/snapshots").unwrap();
+        std::fs::write(
+            format!("tests/snapshots/debug_{name}.svg"),
+            terminal_to_svg(&self.terminal),
+        )
+        .unwrap();
+    }
+
+    fn rows(&self) -> Vec<String> {
+        screen_text(&self.terminal)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn line_text(&self, line: usize) -> String {
+        self.app
+            .testing_rendered_lines()
+            .get(line)
+            .map(|l| l.raw_text.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Every body row must show the matching line of `spread` in both columns,
+    /// which also rules out a visible separator.
+    fn assert_whole_spread(&self, spread: usize, what: &str) {
+        let rows = self.rows();
+        let first = spread * 2 * self.page_height;
+        for y in 0..self.page_height {
+            let row = &rows[Self::BODY_TOP + y];
+            let left = self.line_text(first + y);
+            let right = self.line_text(first + self.page_height + y);
+            assert!(
+                !row.contains("····") && row.contains(&left) && row.contains(&right),
+                "{what}: expected spread {spread} aligned to the top of the screen, but body row \
+                 {y} should show {left:?} | {right:?}\n{}",
+                rows.join("\n")
+            );
+        }
+    }
+
+    fn assert_cursor_on(&self, text: &str, what: &str) {
+        let cursor_bg = bookokrat::theme::current_theme().base_05;
+        let buffer = self.terminal.backend().buffer();
+        let found = buffer
+            .area
+            .positions()
+            .find(|pos| buffer.cell(*pos).unwrap().bg == cursor_bg);
+        let row = found.map(|pos| {
+            (pos.x..buffer.area.width)
+                .map(|x| buffer.cell((x, pos.y)).unwrap().symbol())
+                .collect::<String>()
+        });
+        assert!(
+            row.as_deref().is_some_and(|r| r.starts_with(text)),
+            "{what}: expected the cursor on {text:?}, got {row:?}\n{}",
+            self.rows().join("\n")
+        );
+    }
+}
+
+/// Issue #214: from an aligned page, PageDown/PageUp turn exactly one spread.
+#[test]
+#[parallel]
+fn test_dual_page_down_up_turns_whole_spread() {
+    use crossterm::event::KeyCode;
+    let mut p = DualPaging::new(None);
+    p.page(KeyCode::PageDown);
+    p.save("dual_page_aligned");
+    p.assert_whole_spread(1, "PageDown");
+    p.page(KeyCode::PageDown);
+    p.assert_whole_spread(2, "second PageDown");
+    p.page(KeyCode::PageUp);
+    p.assert_whole_spread(1, "PageUp");
+}
+
+/// The cursor lands on an image that ends the target spread. Skipping past the
+/// image must not pull the view into the following spread.
+#[test]
+#[parallel]
+fn test_dual_normal_page_down_onto_image_at_spread_end() {
+    use crossterm::event::KeyCode;
+    let height = DualPaging::PAGE_HEIGHT;
+    let mut p = DualPaging::new(Some(4 * height - DUAL_IMAGE_HEIGHT));
+    p.keys('n', 1);
+    // Normal mode starts on row 3; walk to row `height - 6` of the right column.
+    p.keys('j', 2 * height - 6 - 3);
+    p.save("dual_image_end_before");
+    p.assert_whole_spread(0, "before PageDown");
+    p.page(KeyCode::PageDown);
+    p.save("dual_image_end_after");
+    p.assert_whole_spread(1, "PageDown onto an image ending the spread");
+}
+
+/// The cursor lands on an image that starts the target spread. Skipping back
+/// over the image must not pull the view into the preceding spread.
+#[test]
+#[parallel]
+fn test_dual_normal_page_up_onto_image_at_spread_start() {
+    use crossterm::event::KeyCode;
+    let mut p = DualPaging::new(Some(2 * DualPaging::PAGE_HEIGHT));
+    p.keys('n', 1);
+    p.page(KeyCode::PageDown);
+    p.assert_whole_spread(1, "first PageDown");
+    p.page(KeyCode::PageDown);
+    p.keys('k', 10);
+    p.save("dual_image_start_before");
+    p.assert_whole_spread(2, "before PageUp");
+    p.page(KeyCode::PageUp);
+    p.save("dual_image_start_after");
+    p.assert_whole_spread(1, "PageUp onto an image starting the spread");
+}
+
+/// PageDown after a line scroll turns to the next spread instead of carrying
+/// the partial offset, and the separator, along.
+#[test]
+#[parallel]
+fn test_dual_page_down_after_line_scroll_realigns() {
+    use crossterm::event::KeyCode;
+    let mut p = DualPaging::new(None);
+    p.keys('j', 5);
+    p.save("dual_offset_down_before");
+    p.page(KeyCode::PageDown);
+    p.save("dual_offset_down_after");
+    p.assert_whole_spread(1, "PageDown after scrolling with j");
+}
+
+/// PageUp from partway through a spread returns to the start of that spread.
+#[test]
+#[parallel]
+fn test_dual_page_up_after_line_scroll_realigns() {
+    use crossterm::event::KeyCode;
+    let mut p = DualPaging::new(None);
+    p.page(KeyCode::PageDown);
+    p.keys('j', 5);
+    p.save("dual_offset_up_before");
+    p.page(KeyCode::PageUp);
+    p.save("dual_offset_up_after");
+    p.assert_whole_spread(1, "PageUp after scrolling with j");
+}
+
+/// In normal mode, `scrolloff` shifts the view as the cursor nears the bottom
+/// of a column. PageDown must still land on a whole spread.
+#[test]
+#[parallel]
+fn test_dual_normal_page_down_after_scrolloff_realigns() {
+    use crossterm::event::KeyCode;
+    let mut p = DualPaging::new(None);
+    p.keys('n', 1);
+    p.keys('j', DualPaging::PAGE_HEIGHT - 2 - 3);
+    p.save("dual_scrolloff_before");
+    p.page(KeyCode::PageDown);
+    p.save("dual_scrolloff_after");
+    p.assert_whole_spread(1, "PageDown after the cursor shifted the view");
+}
+
+/// Paging keeps the cursor on the same row of the same column.
+#[test]
+#[parallel]
+fn test_dual_normal_paging_keeps_cursor_place() {
+    use crossterm::event::KeyCode;
+    // Row 10 of the left and right columns; normal mode starts on row 3.
+    for (moves, start, next) in [
+        (7, "L0008", "L0062"),
+        (7 + DualPaging::PAGE_HEIGHT, "L0035", "L0089"),
+    ] {
+        let mut p = DualPaging::new(None);
+        p.keys('n', 1);
+        p.keys('j', moves);
+        p.assert_cursor_on(start, "start");
+        p.page(KeyCode::PageDown);
+        p.assert_whole_spread(1, "PageDown");
+        p.assert_cursor_on(next, "PageDown");
+        p.page(KeyCode::PageUp);
+        p.assert_whole_spread(0, "PageUp");
+        p.assert_cursor_on(start, "PageUp");
+    }
+}
+
+/// With no page left to turn, the cursor moves to the first or last line.
+#[test]
+#[parallel]
+fn test_dual_normal_paging_at_chapter_ends() {
+    use crossterm::event::KeyCode;
+    let mut p = DualPaging::new(None);
+    p.keys('n', 1);
+    p.page(KeyCode::PageUp);
+    p.assert_cursor_on("Paging", "PageUp on the first page");
+    for _ in 0..9 {
+        p.page(KeyCode::PageDown);
+    }
+    p.assert_whole_spread(7, "PageDown on the last page");
+    p.assert_cursor_on("L0399", "PageDown on the last page");
+}
+
+/// Shrinking the window can leave the cursor off screen. Paging starts from the
+/// visible page and brings the cursor back.
+#[test]
+#[parallel]
+fn test_dual_normal_page_down_after_shrinking_window() {
+    use crossterm::event::KeyCode;
+    let mut p = DualPaging::new(None);
+    p.keys('n', 1);
+    p.keys('j', 20);
+    p.page_height = 7;
+    p.terminal = create_test_terminal(100, 10);
+    p.draw();
+    p.assert_whole_spread(0, "after shrinking");
+    p.page(KeyCode::PageDown);
+    p.assert_whole_spread(1, "PageDown after shrinking");
+    p.assert_cursor_on("L", "PageDown after shrinking");
+}
+
+/// In a short window an image can fill a whole spread. Paging must neither skip
+/// that spread nor get stuck on it.
+#[test]
+#[parallel]
+fn test_dual_normal_paging_across_image_filling_spread() {
+    use crossterm::event::KeyCode;
+    let mut p = DualPaging::with_page_height(Some(20), 5);
+    p.keys('n', 1);
+    for spread in 1..=5 {
+        p.page(KeyCode::PageDown);
+        p.assert_whole_spread(spread, "PageDown");
+    }
+    for spread in (0..5).rev() {
+        p.page(KeyCode::PageUp);
+        p.assert_whole_spread(spread, "PageUp");
+    }
+}
