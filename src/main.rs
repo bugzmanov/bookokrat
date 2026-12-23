@@ -445,6 +445,15 @@ fn main() -> Result<()> {
         (Some("bookmarks.json".to_string()), None)
     };
     let image_cache_dir = lib_paths.as_ref().ok().map(|p| p.image_cache_dir.clone());
+    // Folders below the library are libraries of their own whenever library
+    // data is kept in the per-library store.
+    let library_store = if args.test_mode || lib_paths.is_err() {
+        None
+    } else {
+        library::LibraryStore::system()
+            .inspect_err(|e| warn!("Folders will share this library's data: {e}"))
+            .ok()
+    };
     let mut app = App::new_with_background_library_scan(
         book_directory,
         bookmark_file.as_deref(),
@@ -452,6 +461,7 @@ fn main() -> Result<()> {
         comments_dir.as_deref(),
         image_cache_dir,
         runtime_settings,
+        library_store,
     );
     app.set_zen_mode(args.zen_mode);
     app.set_test_mode(args.test_mode);

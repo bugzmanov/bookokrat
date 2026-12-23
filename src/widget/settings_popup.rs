@@ -26,6 +26,7 @@ pub enum SettingsAction {
     RenderModeChanged,
     EpubImageSizeChanged,
     InlineAnnotationsChanged,
+    FoldersChanged,
     TestLookupCommand,
     TestSynctexEditor,
 }
@@ -125,9 +126,11 @@ enum GeneralOption {
     EpubImagesCompact,
     AnnotationsInline,
     AnnotationsHidden,
+    FoldersHidden,
+    FoldersShown,
 }
 
-const GENERAL_OPTIONS: [GeneralOption; 16] = [
+const GENERAL_OPTIONS: [GeneralOption; 18] = [
     GeneralOption::PdfEnabled,
     GeneralOption::PdfDisabled,
     GeneralOption::PdfRenderPage,
@@ -144,6 +147,8 @@ const GENERAL_OPTIONS: [GeneralOption; 16] = [
     GeneralOption::EpubImagesCompact,
     GeneralOption::AnnotationsInline,
     GeneralOption::AnnotationsHidden,
+    GeneralOption::FoldersHidden,
+    GeneralOption::FoldersShown,
 ];
 
 impl GeneralOption {
@@ -165,6 +170,8 @@ impl GeneralOption {
             Self::EpubImagesCompact => 13,
             Self::AnnotationsInline => 14,
             Self::AnnotationsHidden => 15,
+            Self::FoldersHidden => 16,
+            Self::FoldersShown => 17,
         }
     }
 
@@ -773,6 +780,7 @@ impl SettingsPopup {
         let zen_hide_border = snapshot.zen_hide_border;
         let current_image_size = snapshot.epub_image_size;
         let show_inline_annotations = snapshot.show_inline_annotations;
+        let show_folders = snapshot.show_folders;
 
         vec![
             SettingsSection {
@@ -886,6 +894,29 @@ impl SettingsPopup {
                         label: "Hidden",
                         hint: Some("underline only, K peeks"),
                         selected: !show_inline_annotations,
+                        enabled: true,
+                    },
+                ],
+            },
+            SettingsSection {
+                title: "Folders",
+                title_indent: 0,
+                options_indent: 2,
+                options_top_spacing: 0,
+                enabled: true,
+                options: vec![
+                    SettingsOption {
+                        id: GeneralOption::FoldersHidden,
+                        label: "Hidden",
+                        hint: Some("books of this folder only"),
+                        selected: !show_folders,
+                        enabled: true,
+                    },
+                    SettingsOption {
+                        id: GeneralOption::FoldersShown,
+                        label: "Shown",
+                        hint: Some("each folder is its own library"),
+                        selected: show_folders,
                         enabled: true,
                     },
                 ],
@@ -1351,7 +1382,9 @@ impl SettingsPopup {
             | GeneralOption::EpubImagesAdaptive
             | GeneralOption::EpubImagesCompact
             | GeneralOption::AnnotationsInline
-            | GeneralOption::AnnotationsHidden => true,
+            | GeneralOption::AnnotationsHidden
+            | GeneralOption::FoldersHidden
+            | GeneralOption::FoldersShown => true,
         }
     }
 
@@ -1506,6 +1539,22 @@ impl SettingsPopup {
                     self.settings
                         .update(|settings| settings.show_inline_annotations = false);
                     return Some(SettingsAction::InlineAnnotationsChanged);
+                }
+                None
+            }
+            GeneralOption::FoldersHidden => {
+                if snapshot.show_folders {
+                    self.settings
+                        .update(|settings| settings.show_folders = false);
+                    return Some(SettingsAction::FoldersChanged);
+                }
+                None
+            }
+            GeneralOption::FoldersShown => {
+                if !snapshot.show_folders {
+                    self.settings
+                        .update(|settings| settings.show_folders = true);
+                    return Some(SettingsAction::FoldersChanged);
                 }
                 None
             }

@@ -189,6 +189,10 @@ pub struct Settings {
     #[serde(default)]
     pub book_sort_order: BookSortOrder,
 
+    /// Lists subfolders in the book list and treats each as a library of its own.
+    #[serde(default)]
+    pub show_folders: bool,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nav_panel_width: Option<u16>,
 
@@ -242,6 +246,7 @@ impl Default for Settings {
             invert_scroll_direction: false,
             zen_hide_border: false,
             book_sort_order: BookSortOrder::default(),
+            show_folders: false,
             lookup_command: None,
             lookup_display: LookupDisplay::default(),
             nav_panel_width: None,
@@ -708,6 +713,7 @@ fn app_managed_key_values(settings: &Settings) -> Vec<(String, String)> {
                 BookSortOrder::ByType => "by_type".into(),
             },
         ),
+        ("show_folders".into(), format!("{}", settings.show_folders)),
         (
             "nav_panel_width".into(),
             settings
@@ -797,6 +803,7 @@ fn generate_settings_yaml(settings: &Settings) -> String {
     ));
     content.push_str(&format!("zen_hide_border: {}\n", settings.zen_hide_border));
     content.push_str(&format!("book_sort_order: {}\n", sort_str));
+    content.push_str(&format!("show_folders: {}\n", settings.show_folders));
     if let Some(w) = settings.nav_panel_width {
         content.push_str(&format!("nav_panel_width: {}\n", w));
     }
@@ -1162,5 +1169,22 @@ my_custom_flag: true
         let backup_content = fs::read_to_string(backup).unwrap();
         assert!(backup_content.contains("theme: \"Old\""));
         assert!(backup_content.contains("margin: 11"));
+    }
+
+    #[test]
+    fn config_without_show_folders_keeps_folders_hidden() {
+        let legacy_file = "# my notes\nversion: 3\ntheme: \"Oceanic Next\"\n";
+        let legacy: Settings = serde_yaml::from_str(legacy_file).unwrap();
+        assert!(!legacy.show_folders);
+
+        let shown = Settings {
+            show_folders: true,
+            ..legacy
+        };
+        let updated = update_settings_values(legacy_file, &shown);
+        assert!(updated.starts_with("# my notes\n"));
+        assert!(updated.contains("\nshow_folders: true\n"));
+        let reloaded: Settings = serde_yaml::from_str(&updated).unwrap();
+        assert!(reloaded.show_folders);
     }
 }

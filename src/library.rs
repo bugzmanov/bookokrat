@@ -9,10 +9,92 @@ pub struct LibraryPaths {
     pub image_cache_dir: PathBuf,
 }
 
+#[derive(Clone)]
 struct BaseDirs {
     data_dir: PathBuf,
     cache_dir: PathBuf,
     state_dir: Option<PathBuf>,
+}
+
+/// Where every library keeps its data. Lets a running app reach the library
+/// of a folder other than the one it was started in.
+#[derive(Clone)]
+pub struct LibraryStore {
+    base_dirs: BaseDirs,
+}
+
+pub struct NestedRecentBook {
+    pub path: String,
+    pub library_dir: PathBuf,
+    pub last_read: chrono::DateTime<chrono::Utc>,
+}
+
+impl LibraryStore {
+    pub fn system() -> Result<Self> {
+        Ok(Self {
+            base_dirs: BaseDirs::from_system()?,
+        })
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn rooted_at(root: &Path) -> Self {
+        Self {
+            base_dirs: BaseDirs::for_tests(root),
+        }
+    }
+
+    /// Paths of the library of `library_dir`. Creates nothing: browsing a
+    /// folder leaves no trace until something is saved for it.
+    pub fn paths_for(&self, library_dir: &Path) -> Result<LibraryPaths> {
+        library_paths(&plain_spelling(library_dir), &self.base_dirs)
+    }
+
+    /// The most recently read book among the libraries of folders below `root`.
+    pub fn most_recent_nested_book(&self, root: &Path) -> Option<NestedRecentBook> {
+        let libraries_dir = self.base_dirs.libraries_dir();
+        let recent = find_most_recent_book_where(&libraries_dir, |book, bookmarks| {
+            self.nested_library_dir(root, Path::new(book), bookmarks)
+                .is_some()
+        })?;
+        let library_dir = self.nested_library_dir(
+            root,
+            Path::new(&recent.path),
+            Path::new(&recent.source_bookmarks),
+        )?;
+        Some(NestedRecentBook {
+            path: recent.path,
+            library_dir,
+            last_read: recent.last_read,
+        })
+    }
+
+    /// The folder between `root` and `book` whose library is stored in `bookmarks_file`.
+    fn nested_library_dir(
+        &self,
+        root: &Path,
+        book: &Path,
+        bookmarks_file: &Path,
+    ) -> Option<PathBuf> {
+        book.ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != root && dir.starts_with(root))
+            .find(|dir| {
+                self.paths_for(dir)
+                    .is_ok_and(|paths| paths.bookmarks_file == bookmarks_file)
+            })
+            .map(Path::to_path_buf)
+    }
+}
+
+const BOOKMARKS_FILE_NAME: &str = "bookmarks.json";
+
+/// Windows spells canonical paths `\\?\C:\…`. A folder's library is keyed by
+/// the plain spelling, the one a launch inside the folder uses.
+fn plain_spelling(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(plain) if !plain.starts_with(r"UNC\") => PathBuf::from(plain),
+        _ => path.to_path_buf(),
+    }
 }
 
 impl BaseDirs {
@@ -35,11 +117,15 @@ impl BaseDirs {
             .join(slug)
     }
 
+    fn libraries_dir(&self) -> PathBuf {
+        self.data_dir.join("bookokrat").join("libraries")
+    }
+
     fn app_state_or_cache_dir(&self) -> &Path {
         self.state_dir.as_deref().unwrap_or(&self.cache_dir)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn for_tests(root: &Path) -> Self {
         Self {
             data_dir: root.join("data"),
@@ -102,6 +188,22 @@ fn resolve_library_paths_with_base_dirs(
     library_dir: &Path,
     base_dirs: &BaseDirs,
 ) -> Result<LibraryPaths> {
+    let paths = library_paths(library_dir, base_dirs)?;
+    let LibraryPaths {
+        comments_dir,
+        image_cache_dir,
+        ..
+    } = &paths;
+
+    fs::create_dir_all(comments_dir)
+        .with_context(|| format!("Failed to create comments directory: {comments_dir:?}"))?;
+    fs::create_dir_all(image_cache_dir)
+        .with_context(|| format!("Failed to create image cache directory: {image_cache_dir:?}"))?;
+
+    Ok(paths)
+}
+
+fn library_paths(library_dir: &Path, base_dirs: &BaseDirs) -> Result<LibraryPaths> {
     let abs_path = if library_dir.is_absolute() {
         library_dir.to_path_buf()
     } else {
@@ -115,29 +217,17 @@ fn resolve_library_paths_with_base_dirs(
     let data_dir = base_dirs.library_data_dir(&slug);
     let cache_dir = base_dirs.library_cache_dir(&slug);
 
-    let bookmarks_file = data_dir.join("bookmarks.json");
-    let comments_dir = data_dir.join("comments");
-    let image_cache_dir = cache_dir.join("temp_images");
-
-    fs::create_dir_all(&data_dir)
-        .with_context(|| format!("Failed to create data directory: {data_dir:?}"))?;
-    fs::create_dir_all(&comments_dir)
-        .with_context(|| format!("Failed to create comments directory: {comments_dir:?}"))?;
-    fs::create_dir_all(&image_cache_dir)
-        .with_context(|| format!("Failed to create image cache directory: {image_cache_dir:?}"))?;
-
     Ok(LibraryPaths {
-        bookmarks_file,
-        comments_dir,
-        image_cache_dir,
+        bookmarks_file: data_dir.join(BOOKMARKS_FILE_NAME),
+        comments_dir: data_dir.join("comments"),
+        image_cache_dir: cache_dir.join("temp_images"),
     })
 }
 
 /// Return the path to the `libraries/` directory under the data dir.
 /// Does not create any directories.
 pub fn libraries_data_dir() -> Result<PathBuf> {
-    let base_dirs = BaseDirs::from_system()?;
-    Ok(base_dirs.data_dir.join("bookokrat").join("libraries"))
+    Ok(BaseDirs::from_system()?.libraries_dir())
 }
 
 /// Return the cache directory holding copies of documents read from stdin.
@@ -164,11 +254,21 @@ pub fn global_marks_file() -> Result<PathBuf> {
 pub struct MostRecentBook {
     pub path: String,
     pub source_bookmarks: String,
+    pub last_read: chrono::DateTime<chrono::Utc>,
 }
 
 /// Scan all library bookmarks under `libraries_dir` and return the most recently
 /// read book along with its source bookmarks file.
 pub fn find_most_recent_book_in(libraries_dir: &Path) -> Option<MostRecentBook> {
+    find_most_recent_book_where(libraries_dir, |_, _| true)
+}
+
+/// Like `find_most_recent_book_in`, considering only libraries whose latest
+/// book and bookmarks file pass `accept`.
+fn find_most_recent_book_where(
+    libraries_dir: &Path,
+    accept: impl Fn(&str, &Path) -> bool,
+) -> Option<MostRecentBook> {
     if !libraries_dir.exists() {
         return None;
     }
@@ -179,7 +279,7 @@ pub fn find_most_recent_book_in(libraries_dir: &Path) -> Option<MostRecentBook> 
         if !entry.path().is_dir() {
             continue;
         }
-        let bookmarks_file = entry.path().join("bookmarks.json");
+        let bookmarks_file = entry.path().join(BOOKMARKS_FILE_NAME);
         let bookmarks_path = bookmarks_file.to_string_lossy().to_string();
         let bookmarks = match crate::bookmarks::Bookmarks::load_from_file(&bookmarks_path) {
             Ok(b) => b,
@@ -190,7 +290,7 @@ pub fn find_most_recent_book_in(libraries_dir: &Path) -> Option<MostRecentBook> 
             let path = bookmark
                 .absolute_path
                 .clone()
-                .filter(|p| Path::new(p).exists());
+                .filter(|p| Path::new(p).exists() && accept(p, &bookmarks_file));
 
             if let Some(abs_path) = path {
                 let dominated = most_recent
@@ -203,9 +303,10 @@ pub fn find_most_recent_book_in(libraries_dir: &Path) -> Option<MostRecentBook> 
         }
     }
 
-    most_recent.map(|(_, path, source_bookmarks)| MostRecentBook {
+    most_recent.map(|(last_read, path, source_bookmarks)| MostRecentBook {
         path,
         source_bookmarks,
+        last_read,
     })
 }
 
@@ -435,5 +536,65 @@ mod tests {
         assert!(old_bm.exists());
         let content = fs::read_to_string(&paths.bookmarks_file).unwrap();
         assert!(content.contains("new"));
+    }
+
+    #[test]
+    fn folder_library_ignores_the_windows_verbatim_prefix() {
+        let store = LibraryStore::rooted_at(Path::new("/store"));
+        let plain = store.paths_for(Path::new(r"C:\books\sci-fi")).unwrap();
+        let verbatim = store.paths_for(Path::new(r"\\?\C:\books\sci-fi")).unwrap();
+        assert_eq!(plain.bookmarks_file, verbatim.bookmarks_file);
+
+        let share = Path::new(r"\\?\UNC\server\books");
+        assert_eq!(plain_spelling(share), share);
+    }
+
+    #[test]
+    fn browsing_a_folder_library_creates_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let store = LibraryStore::rooted_at(tmp.path());
+
+        store.paths_for(Path::new("/books/sci-fi")).unwrap();
+
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn most_recent_nested_book_comes_from_a_folder_below_the_root() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = LibraryStore::rooted_at(&root.join("store"));
+        let lib = root.join("lib");
+        let read = |folder: &Path, name: &str| {
+            fs::create_dir_all(folder).unwrap();
+            let book = folder.join(name);
+            fs::write(&book, b"fake").unwrap();
+            let book = book.to_str().unwrap();
+            let bookmarks_file = store.paths_for(folder).unwrap().bookmarks_file;
+            let mut bookmarks =
+                crate::bookmarks::Bookmarks::load_from_file(bookmarks_file.to_str().unwrap())
+                    .unwrap();
+            bookmarks.save_initial_bookmark(
+                book,
+                "chapter".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(book.to_string()),
+            );
+        };
+        read(&lib.join("folder"), "nested.epub");
+        read(&root.join("elsewhere"), "outside.epub");
+        read(&lib, "root.epub");
+
+        let recent = store.most_recent_nested_book(&lib).unwrap();
+
+        assert_eq!(
+            recent.path,
+            lib.join("folder/nested.epub").to_str().unwrap()
+        );
+        assert_eq!(recent.library_dir, lib.join("folder"));
     }
 }
