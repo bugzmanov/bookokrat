@@ -41,16 +41,36 @@ use log::warn;
 // Settings popup (used for themes in all modes)
 use crate::widget::settings_popup::{SettingsAction, SettingsPopup, SettingsTab};
 
+/// Where one library keeps its bookmarks, comments and extracted images.
+#[derive(Clone)]
+struct LibraryLocation {
+    bookmarks_file: Option<String>,
+    comments_dir: Option<PathBuf>,
+    image_cache_dir: Option<PathBuf>,
+}
+
+impl From<crate::library::LibraryPaths> for LibraryLocation {
+    fn from(paths: crate::library::LibraryPaths) -> Self {
+        Self {
+            bookmarks_file: Some(paths.bookmarks_file.to_string_lossy().into_owned()),
+            comments_dir: Some(paths.comments_dir),
+            image_cache_dir: Some(paths.image_cache_dir),
+        }
+    }
+}
+
 pub struct LibraryContext {
     bookmarks: Bookmarks,
     comments_dir: Option<PathBuf>,
+    image_cache_dir: Option<PathBuf>,
 }
 
 impl LibraryContext {
-    fn new(bookmarks: Bookmarks, comments_dir: Option<PathBuf>) -> Self {
+    fn open(location: LibraryLocation) -> Self {
         Self {
-            bookmarks,
-            comments_dir,
+            bookmarks: Bookmarks::load_or_ephemeral(location.bookmarks_file.as_deref()),
+            comments_dir: location.comments_dir,
+            image_cache_dir: location.image_cache_dir,
         }
     }
 
@@ -59,7 +79,11 @@ impl LibraryContext {
         let comments_dir = std::path::Path::new(bookmarks_path)
             .parent()
             .map(|p| p.join("comments"));
-        Ok(Self::new(bookmarks, comments_dir))
+        Ok(Self {
+            bookmarks,
+            comments_dir,
+            image_cache_dir: None,
+        })
     }
 
     fn bookmarks(&self) -> &Bookmarks {
@@ -287,6 +311,10 @@ pub struct App {
     nav_panel_width_override: Option<u16>,
     resizing_nav_panel: bool,
     current_context_override: Option<LibraryContext>,
+    /// Present when every folder below the root is a library of its own.
+    library_store: Option<crate::library::LibraryStore>,
+    root_library: LibraryLocation,
+    image_cache_dir: PathBuf,
     pub pending_force_redraw: bool,
     /// One-shot terminal.clear() without touching images. Used on the
     /// non-kitty PDF path when a freshly converted page image arrives while a
@@ -597,6 +625,7 @@ impl App {
             comments_dir,
             image_cache_dir,
             settings,
+            None,
         )
     }
 
@@ -616,6 +645,7 @@ impl App {
             comments_dir,
             image_cache_dir,
             settings,
+            None,
         )
     }
 
@@ -637,11 +667,14 @@ impl App {
             comments_dir,
             image_cache_dir,
             settings,
+            None,
         )
     }
 
     /// Like `new_with_config_and_settings`, but scans the library on a
-    /// background thread so a large library doesn't delay startup.
+    /// background thread so a large library doesn't delay startup. With a
+    /// `library_store`, every folder below `book_directory` is a library of
+    /// its own.
     pub fn new_with_background_library_scan(
         book_directory: Option<&str>,
         bookmark_file: Option<&str>,
@@ -649,6 +682,7 @@ impl App {
         comments_dir: Option<&Path>,
         image_cache_dir: Option<PathBuf>,
         settings: settings::RuntimeSettings,
+        library_store: Option<crate::library::LibraryStore>,
     ) -> Self {
         Self::new_with_config_and_executor(
             BookManager::new_with_directory_in_background(
@@ -661,6 +695,7 @@ impl App {
             comments_dir,
             image_cache_dir,
             settings,
+            library_store,
         )
     }
 
@@ -672,6 +707,7 @@ impl App {
         comments_dir: Option<&Path>,
         image_cache_dir: Option<PathBuf>,
         settings: settings::RuntimeSettings,
+        library_store: Option<crate::library::LibraryStore>,
     ) -> Self {
         #[cfg(feature = "pdf")]
         let (book_manager, startup_caps) = {
@@ -713,14 +749,16 @@ impl App {
         // the default (enabled) so snapshots don't depend on the host terminal.
         #[cfg(not(any(test, feature = "test-utils")))]
         text_reader.set_underline_color_enabled(startup_caps.supports_underline_color);
-        let home_context = LibraryContext::new(
-            Bookmarks::load_or_ephemeral(bookmark_file),
-            comments_dir.map(|p| p.to_path_buf()),
-        );
-
         let cache_dir =
             image_cache_dir.unwrap_or_else(|| std::env::temp_dir().join("bookokrat_images"));
-        let image_storage = Arc::new(ImageStorage::new(cache_dir).unwrap_or_else(|e| {
+        let root_library = LibraryLocation {
+            bookmarks_file: bookmark_file.map(str::to_string),
+            comments_dir: comments_dir.map(|p| p.to_path_buf()),
+            image_cache_dir: Some(cache_dir.clone()),
+        };
+        let home_context = LibraryContext::open(root_library.clone());
+
+        let image_storage = Arc::new(ImageStorage::new(cache_dir.clone()).unwrap_or_else(|e| {
             error!("Failed to initialize image storage: {e}. Using fallback.");
             ImageStorage::new(std::env::temp_dir().join("bookokrat_images"))
                 .expect("Failed to create fallback image storage")
@@ -787,6 +825,9 @@ impl App {
             nav_panel_width_override: initial_settings.nav_panel_width,
             resizing_nav_panel: false,
             current_context_override: None,
+            library_store,
+            root_library,
+            image_cache_dir: cache_dir,
             pending_force_redraw: false,
             pending_screen_refresh: false,
             #[cfg(unix)]
@@ -845,15 +886,45 @@ impl App {
                 .fix_incompatible_pdf_settings(startup_caps.pdf.supports_scroll_mode);
         }
 
-        let is_first_time_user = app.home_bookmarks().get_most_recent().is_none();
+        let home_recent = app
+            .home_bookmarks()
+            .get_most_recent()
+            .map(|(path, bookmark)| (path, bookmark.absolute_path.clone(), bookmark.last_read));
+        let nested_recent = if auto_load_recent || home_recent.is_none() {
+            app.most_recent_nested_book()
+        } else {
+            None
+        };
+        let is_first_time_user = home_recent.is_none() && nested_recent.is_none();
+        let nested_recent = nested_recent.filter(|nested| {
+            home_recent
+                .as_ref()
+                .is_none_or(|(_, _, home_read)| nested.last_read > *home_read)
+        });
 
         if auto_load_recent
-            && let Some((recent_path, _)) = app.home_bookmarks().get_most_recent()
+            && let Some(nested) = nested_recent
+            && !Self::blocked_by_no_images(&nested.path)
+        {
+            if let Some(library_dir) = nested.library_dir.to_str() {
+                app.change_display_dir(library_dir);
+            }
+            if let Some(listed) = app
+                .book_manager
+                .listed_path(&nested.path, Some(&nested.path))
+                && let Err(e) = app.open_book_for_reading_by_path(&listed, None)
+            {
+                error!("Failed to auto-load most recent book: {e}");
+                app.show_error(format!("Failed to auto-load recent book: {e}"));
+            }
+        } else if auto_load_recent
+            && let Some((recent_path, absolute_path, _)) = home_recent
             && !Self::blocked_by_no_images(&recent_path)
         {
             // If `recent_path` is in a subdirectory of the current library
             // navigate to that subdirectory before opening book for reading
-            if !app.book_manager.contains_book(&recent_path)
+            if app.settings.load().show_folders
+                && !app.book_manager.contains_book(&recent_path)
                 && app.book_manager.is_within_current_library(&recent_path)
             {
                 let recent_dir = Path::new(&recent_path).parent();
@@ -864,8 +935,10 @@ impl App {
                 }
             }
 
-            if app.book_manager.contains_book(&recent_path)
-                && let Err(e) = app.open_book_for_reading_by_path(&recent_path, None)
+            if let Some(listed) = app
+                .book_manager
+                .listed_path(&recent_path, absolute_path.as_deref())
+                && let Err(e) = app.open_book_for_reading_by_path(&listed, None)
             {
                 error!("Failed to auto-load most recent book: {e}");
                 app.show_error(format!("Failed to auto-load recent book: {e}"));
@@ -1298,6 +1371,7 @@ impl App {
         self.jump_list.clear();
 
         let path_buf = std::path::PathBuf::from(path);
+        self.use_image_cache_of_current_book();
         if !crate::terminal::images_disabled()
             && let Err(e) = self.book_images.load_book(&path_buf)
         {
@@ -2158,7 +2232,14 @@ impl App {
                 self.reading_history = None;
             }
             ReadingHistoryAction::OpenBook { path } => {
-                if self.book_manager.contains_book(&path) {
+                let absolute_path = self
+                    .home_bookmarks()
+                    .get_bookmark(&path)
+                    .and_then(|bookmark| bookmark.absolute_path.clone());
+                if let Some(path) = self
+                    .book_manager
+                    .listed_path(&path, absolute_path.as_deref())
+                {
                     self.set_main_panel_focus(MainPanel::Content);
                     self.reading_history = None;
                     if let Err(e) = self.open_book_for_reading_by_path(&path, None) {
@@ -2244,6 +2325,86 @@ impl App {
 
     fn home_bookmarks(&self) -> &Bookmarks {
         self.home_context.bookmarks()
+    }
+
+    fn has_open_book(&self) -> bool {
+        #[cfg(feature = "pdf")]
+        if self.pdf_reader.is_some() {
+            return true;
+        }
+        self.current_book.is_some()
+    }
+
+    /// Makes `library` the home library. A book that is open keeps reading
+    /// from and writing to the library it was opened in.
+    fn enter_library(&mut self, library: LibraryLocation) {
+        let bookmarks_file = library.bookmarks_file.as_deref();
+        if self.home_context.file_path() == bookmarks_file {
+            return;
+        }
+        self.save_bookmark_with_throttle(true);
+
+        // One bookmarks file must never be loaded twice: two copies would
+        // overwrite each other's saves. So the open book's library is moved
+        // between the override and home slots, never reloaded.
+        let returning = self
+            .current_context_override
+            .take_if(|context| context.file_path() == bookmarks_file);
+        let open_book_lives_there = returning.is_some();
+        let home = returning.unwrap_or_else(|| LibraryContext::open(library));
+        let left = std::mem::replace(&mut self.home_context, home);
+        if self.has_open_book() && !open_book_lives_there && self.current_context_override.is_none()
+        {
+            self.current_context_override = Some(left);
+        }
+    }
+
+    /// The library of `folder` and the path the book list shows it under.
+    /// `None` when folders are not libraries of their own.
+    fn folder_library(&self, folder: &str) -> Result<Option<(LibraryLocation, String)>> {
+        let Some(store) = self.library_store.as_ref() else {
+            return Ok(None);
+        };
+        if self.book_manager.is_root(folder) {
+            return Ok(Some((self.root_library.clone(), folder.to_string())));
+        }
+        // A folder's library names its books by absolute path, like any
+        // library opened from elsewhere.
+        let folder = std::fs::canonicalize(folder)?;
+        let listed_as = folder
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("folder name is not valid UTF-8"))?
+            .to_string();
+        Ok(Some((store.paths_for(&folder)?.into(), listed_as)))
+    }
+
+    /// The most recently read book in the libraries of folders below the root.
+    fn most_recent_nested_book(&self) -> Option<crate::library::NestedRecentBook> {
+        let store = self.library_store.as_ref()?;
+        if !self.settings.load().show_folders || self.book_manager.is_calibre_mode() {
+            return None;
+        }
+        let root = std::fs::canonicalize(self.book_manager.root_directory()).ok()?;
+        store.most_recent_nested_book(&root)
+    }
+
+    /// Extracted images go to the cache of the library the open book belongs to.
+    fn use_image_cache_of_current_book(&mut self) {
+        let cache_dir = self
+            .current_book_context()
+            .image_cache_dir
+            .clone()
+            .or_else(|| self.root_library.image_cache_dir.clone());
+        let Some(cache_dir) = cache_dir.filter(|dir| *dir != self.image_cache_dir) else {
+            return;
+        };
+        match ImageStorage::new(cache_dir.clone()) {
+            Ok(storage) => {
+                self.book_images = BookImages::new(Arc::new(storage));
+                self.image_cache_dir = cache_dir;
+            }
+            Err(e) => error!("Failed to switch the image cache to {cache_dir:?}: {e}"),
+        }
     }
 
     fn current_book_context(&self) -> &LibraryContext {
@@ -4167,8 +4328,21 @@ impl App {
         }
     }
 
+    /// Shows `display_dir` in the book list and makes its library the home library.
     fn change_display_dir(&mut self, display_dir: &str) {
-        self.book_manager.navigate_to(display_dir);
+        let destination = match self.folder_library(display_dir) {
+            Ok(Some((library, listed_as))) => {
+                self.enter_library(library);
+                listed_as
+            }
+            Ok(None) => display_dir.to_string(),
+            Err(e) => {
+                error!("Failed to open the library of {display_dir}: {e}");
+                self.show_error(format!("Failed to open folder: {e}"));
+                return;
+            }
+        };
+        self.book_manager.navigate_to(&destination);
         self.navigation_panel
             .book_list
             .set_books(self.book_manager.get_books());
@@ -5590,6 +5764,13 @@ impl App {
             SettingsAction::InlineAnnotationsChanged => {
                 let enabled = self.settings.load().show_inline_annotations;
                 self.text_reader.set_show_inline_annotations(enabled);
+            }
+            SettingsAction::FoldersChanged => {
+                if !self.settings.load().show_folders {
+                    let root = self.book_manager.root_directory().to_string();
+                    self.change_display_dir(&root);
+                }
+                self.reload_book_list();
             }
             SettingsAction::RenderModeChanged => {
                 // Page and scroll mode store the reading position differently, so
@@ -9312,12 +9493,16 @@ mod tests {
             }
 
             fn new_app(&self, auto_load_recent: bool, cache_name: &str) -> App {
-                App::new_with_config(
+                App::new_with_config_and_settings(
                     Some(self.lib.to_str().unwrap()),
                     Some(self.bookmarks.to_str().unwrap()),
                     auto_load_recent,
                     None,
                     Some(self.root.join(cache_name)),
+                    settings::RuntimeSettings::in_memory(settings::Settings {
+                        show_folders: true,
+                        ..settings::Settings::default()
+                    }),
                 )
             }
         }
@@ -9519,6 +9704,414 @@ mod tests {
 
             assert_nothing_opened(&app);
             assert_at_library_root(&app, &library);
+        }
+    }
+
+    mod folder_libraries {
+        use super::*;
+        use crate::library::{LibraryPaths, LibraryStore};
+        use crate::navigation_panel::NavigationPanelAction;
+        use std::path::PathBuf;
+
+        struct Shelf {
+            _dir: tempfile::TempDir,
+            lib: PathBuf,
+            store: LibraryStore,
+        }
+
+        impl Shelf {
+            fn new() -> Self {
+                let dir = tempfile::TempDir::new().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let shelf = Self {
+                    lib: root.join("lib"),
+                    store: LibraryStore::rooted_at(&root.join("store")),
+                    _dir: dir,
+                };
+                for book in [
+                    shelf.root_book(),
+                    shelf.sci_fi_book(),
+                    shelf.classics_book(),
+                ] {
+                    std::fs::create_dir_all(book.parent().unwrap()).unwrap();
+                    create_fake_epub_file(
+                        &book,
+                        &FakeBookConfig {
+                            title: book.file_stem().unwrap().to_string_lossy().into_owned(),
+                            chapter_count: 3,
+                            words_per_chapter: 30,
+                        },
+                    )
+                    .unwrap();
+                }
+                shelf
+            }
+
+            fn sci_fi(&self) -> PathBuf {
+                self.lib.join("sci-fi")
+            }
+
+            fn classics(&self) -> PathBuf {
+                self.lib.join("classics")
+            }
+
+            fn root_book(&self) -> PathBuf {
+                self.lib.join("root_book.epub")
+            }
+
+            fn sci_fi_book(&self) -> PathBuf {
+                self.sci_fi().join("same_name.epub")
+            }
+
+            fn classics_book(&self) -> PathBuf {
+                self.classics().join("same_name.epub")
+            }
+
+            fn paths(&self, folder: &Path) -> LibraryPaths {
+                self.store.paths_for(folder).unwrap()
+            }
+
+            fn bookmarks(&self, folder: &Path) -> Bookmarks {
+                Bookmarks::load_from_file(self.paths(folder).bookmarks_file.to_str().unwrap())
+                    .unwrap()
+            }
+
+            /// Starts the app the way `main` does for a launch on `folder`,
+            /// with folders shown.
+            fn launch(&self, folder: &Path, auto_load_recent: bool) -> App {
+                self.launch_spelled(folder.to_str().unwrap(), folder, auto_load_recent)
+            }
+
+            /// Like `launch`, with `folder` passed to the app as `spelling`.
+            fn launch_spelled(&self, spelling: &str, folder: &Path, auto_load_recent: bool) -> App {
+                self.launch_with(spelling, folder, auto_load_recent, true)
+            }
+
+            fn launch_with(
+                &self,
+                spelling: &str,
+                folder: &Path,
+                auto_load_recent: bool,
+                show_folders: bool,
+            ) -> App {
+                let paths = self.paths(folder);
+                let settings = settings::RuntimeSettings::in_memory(settings::Settings {
+                    show_folders,
+                    ..settings::Settings::default()
+                });
+                App::new_with_config_and_executor(
+                    BookManager::new_with_directory(spelling, settings.clone()),
+                    paths.bookmarks_file.to_str(),
+                    auto_load_recent,
+                    Box::new(RealSystemCommandExecutor),
+                    Some(&paths.comments_dir),
+                    Some(paths.image_cache_dir.clone()),
+                    settings,
+                    Some(self.store.clone()),
+                )
+            }
+        }
+
+        fn enter(app: &mut App, folder: &Path) {
+            app.handle_navigation_panel_action(NavigationPanelAction::NavigateToDir {
+                dir_path: folder.to_str().unwrap().to_string(),
+            });
+        }
+
+        fn open(app: &mut App, book: &Path) {
+            app.handle_navigation_panel_action(NavigationPanelAction::SelectBook {
+                book_path: book.to_str().unwrap().to_string(),
+            });
+            assert_eq!(
+                app.navigation_panel.current_book_path.as_deref(),
+                book.to_str(),
+                "setup: {book:?} must open"
+            );
+        }
+
+        fn read_to_chapter(app: &mut App, chapter: usize) {
+            app.navigate_to_chapter(chapter).unwrap();
+            app.save_bookmark_with_throttle(true);
+        }
+
+        fn saved_chapter(bookmarks: &Bookmarks, book: &Path) -> Option<usize> {
+            bookmarks
+                .get_bookmark(book.to_str().unwrap())
+                .and_then(|bookmark| bookmark.chapter_index)
+        }
+
+        #[test]
+        fn folder_book_is_recorded_in_the_folders_library() {
+            let shelf = Shelf::new();
+            let mut app = shelf.launch(&shelf.lib, false);
+
+            enter(&mut app, &shelf.sci_fi());
+            open(&mut app, &shelf.sci_fi_book());
+            read_to_chapter(&mut app, 1);
+
+            assert_eq!(
+                saved_chapter(&shelf.bookmarks(&shelf.sci_fi()), &shelf.sci_fi_book()),
+                Some(1),
+                "the folder's own library must hold the bookmark"
+            );
+            assert!(
+                shelf.bookmarks(&shelf.lib).get_most_recent().is_none(),
+                "the library the app was started in must stay untouched"
+            );
+        }
+
+        #[test]
+        fn same_named_books_in_sibling_folders_share_no_comments_or_images() {
+            let shelf = Shelf::new();
+            let mut app = shelf.launch(&shelf.lib, false);
+
+            enter(&mut app, &shelf.sci_fi());
+            open(&mut app, &shelf.sci_fi_book());
+            let sci_fi = shelf.paths(&shelf.sci_fi());
+            assert_eq!(
+                app.current_book_comments_dir(),
+                Some(sci_fi.comments_dir.as_path())
+            );
+            assert_eq!(app.image_cache_dir, sci_fi.image_cache_dir);
+
+            enter(&mut app, &shelf.lib);
+            enter(&mut app, &shelf.classics());
+            open(&mut app, &shelf.classics_book());
+            let classics = shelf.paths(&shelf.classics());
+            assert_eq!(
+                app.current_book_comments_dir(),
+                Some(classics.comments_dir.as_path())
+            );
+            assert_eq!(app.image_cache_dir, classics.image_cache_dir);
+            assert_ne!(sci_fi.comments_dir, classics.comments_dir);
+        }
+
+        #[test]
+        fn position_saved_through_navigation_is_restored_by_a_launch_inside_the_folder() {
+            let shelf = Shelf::new();
+            {
+                let mut app = shelf.launch(&shelf.lib, false);
+                enter(&mut app, &shelf.sci_fi());
+                open(&mut app, &shelf.sci_fi_book());
+                read_to_chapter(&mut app, 2);
+            }
+
+            let spelling = format!("{}/.", shelf.sci_fi().display());
+            let mut app = shelf.launch_spelled(&spelling, &shelf.sci_fi(), false);
+            let listed = app.book_manager.get_books()[0].path.clone();
+            assert_ne!(listed, shelf.sci_fi_book().to_str().unwrap());
+            open(&mut app, Path::new(&listed));
+
+            assert_eq!(app.current_chapter(), Some(2));
+        }
+
+        #[test]
+        fn position_saved_by_a_launch_inside_the_folder_is_restored_through_navigation() {
+            let shelf = Shelf::new();
+            {
+                let spelling = format!("{}/.", shelf.sci_fi().display());
+                let mut app = shelf.launch_spelled(&spelling, &shelf.sci_fi(), false);
+                let listed = app.book_manager.get_books()[0].path.clone();
+                open(&mut app, Path::new(&listed));
+                read_to_chapter(&mut app, 2);
+            }
+
+            let mut app = shelf.launch(&shelf.lib, false);
+            enter(&mut app, &shelf.sci_fi());
+            open(&mut app, &shelf.sci_fi_book());
+
+            assert_eq!(app.current_chapter(), Some(2));
+        }
+
+        #[test]
+        fn open_book_stays_in_its_library_while_other_folders_are_browsed() {
+            let shelf = Shelf::new();
+            let mut app = shelf.launch(&shelf.lib, false);
+            open(&mut app, &shelf.root_book());
+
+            enter(&mut app, &shelf.sci_fi());
+            read_to_chapter(&mut app, 1);
+
+            assert_eq!(
+                app.home_bookmarks().file_path(),
+                shelf.paths(&shelf.sci_fi()).bookmarks_file.to_str(),
+                "the folder shown in the list is the home library"
+            );
+            assert_eq!(
+                saved_chapter(&shelf.bookmarks(&shelf.lib), &shelf.root_book()),
+                Some(1),
+                "the open book keeps writing to the library it was opened in"
+            );
+            assert!(
+                shelf.bookmarks(&shelf.sci_fi()).get_most_recent().is_none(),
+                "browsing a folder must not record the open book there"
+            );
+
+            enter(&mut app, &shelf.lib);
+            read_to_chapter(&mut app, 2);
+
+            assert!(
+                app.current_context_override.is_none(),
+                "back in its own library the open book needs no override"
+            );
+            assert_eq!(
+                saved_chapter(&shelf.bookmarks(&shelf.lib), &shelf.root_book()),
+                Some(2)
+            );
+        }
+
+        #[test]
+        fn history_entry_recorded_under_another_spelling_still_opens() {
+            let shelf = Shelf::new();
+            let recorded_as = {
+                let spelling = format!("{}/.", shelf.sci_fi().display());
+                let mut app = shelf.launch_spelled(&spelling, &shelf.sci_fi(), false);
+                let listed = app.book_manager.get_books()[0].path.clone();
+                open(&mut app, Path::new(&listed));
+                app.save_bookmark_with_throttle(true);
+                listed
+            };
+            assert_ne!(recorded_as, shelf.sci_fi_book().to_str().unwrap());
+
+            let mut app = shelf.launch(&shelf.lib, false);
+            enter(&mut app, &shelf.sci_fi());
+            app.handle_reading_history_action(ReadingHistoryAction::OpenBook { path: recorded_as });
+
+            assert_eq!(
+                app.navigation_panel.current_book_path.as_deref(),
+                shelf.sci_fi_book().to_str()
+            );
+        }
+
+        #[test]
+        fn startup_resumes_the_latest_book_from_a_folder_library() {
+            let shelf = Shelf::new();
+            {
+                let mut app = shelf.launch(&shelf.lib, false);
+                open(&mut app, &shelf.root_book());
+                enter(&mut app, &shelf.sci_fi());
+                open(&mut app, &shelf.sci_fi_book());
+                app.save_bookmark_with_throttle(true);
+            }
+
+            let app = shelf.launch(&shelf.lib, true);
+
+            assert_eq!(
+                app.navigation_panel.current_book_path.as_deref(),
+                shelf.sci_fi_book().to_str()
+            );
+            assert_eq!(
+                app.book_manager.get_books()[0].path,
+                shelf.lib.to_str().unwrap(),
+                "the folder is shown, with the way back to the root on top"
+            );
+            assert_eq!(
+                app.home_bookmarks().file_path(),
+                shelf.paths(&shelf.sci_fi()).bookmarks_file.to_str()
+            );
+        }
+
+        #[test]
+        fn startup_resumes_the_root_book_when_it_was_read_last() {
+            let shelf = Shelf::new();
+            {
+                let mut app = shelf.launch(&shelf.lib, false);
+                enter(&mut app, &shelf.sci_fi());
+                open(&mut app, &shelf.sci_fi_book());
+                enter(&mut app, &shelf.lib);
+                open(&mut app, &shelf.root_book());
+                app.save_bookmark_with_throttle(true);
+            }
+
+            let app = shelf.launch(&shelf.lib, true);
+
+            assert_eq!(
+                app.navigation_panel.current_book_path.as_deref(),
+                shelf.root_book().to_str()
+            );
+            assert_eq!(
+                app.book_manager.current_directory(),
+                shelf.lib.to_str().unwrap()
+            );
+        }
+
+        #[test]
+        fn library_read_only_inside_folders_is_not_a_first_launch() {
+            let shelf = Shelf::new();
+            {
+                let mut app = shelf.launch(&shelf.lib, false);
+                enter(&mut app, &shelf.sci_fi());
+                open(&mut app, &shelf.sci_fi_book());
+                app.save_bookmark_with_throttle(true);
+            }
+
+            let app = shelf.launch(&shelf.lib, true);
+
+            assert!(
+                app.help_popup.is_none(),
+                "the first-launch help must not greet a returning reader"
+            );
+            assert_eq!(
+                app.navigation_panel.current_book_path.as_deref(),
+                shelf.sci_fi_book().to_str()
+            );
+        }
+
+        fn lists_folders(app: &App) -> bool {
+            app.book_manager
+                .get_books()
+                .iter()
+                .any(|entry| entry.format == BookFormat::Dir)
+        }
+
+        #[test]
+        fn folders_stay_hidden_until_the_setting_is_on() {
+            let shelf = Shelf::new();
+            {
+                let mut app = shelf.launch(&shelf.lib, false);
+                assert!(lists_folders(&app));
+                enter(&mut app, &shelf.sci_fi());
+                open(&mut app, &shelf.sci_fi_book());
+                app.save_bookmark_with_throttle(true);
+            }
+
+            let lib = shelf.lib.to_str().unwrap();
+            let app = shelf.launch_with(lib, &shelf.lib, true, false);
+
+            assert!(!lists_folders(&app));
+            assert_eq!(
+                app.navigation_panel.current_book_path, None,
+                "a book inside a hidden folder must not be resumed"
+            );
+            assert_eq!(app.book_manager.current_directory(), lib);
+        }
+
+        #[test]
+        fn hiding_folders_returns_the_list_to_the_root() {
+            let shelf = Shelf::new();
+            let mut app = shelf.launch(&shelf.lib, false);
+            enter(&mut app, &shelf.sci_fi());
+
+            app.settings
+                .update(|settings| settings.show_folders = false);
+            app.handle_settings_action(SettingsAction::FoldersChanged);
+
+            assert_eq!(
+                app.book_manager.current_directory(),
+                shelf.lib.to_str().unwrap()
+            );
+            assert!(
+                app.navigation_panel
+                    .book_list
+                    .find_book_index_by_path(shelf.root_book().to_str().unwrap())
+                    .is_some(),
+                "the book list shows the root again"
+            );
+            assert!(!lists_folders(&app));
+            assert_eq!(
+                app.home_bookmarks().file_path(),
+                shelf.paths(&shelf.lib).bookmarks_file.to_str()
+            );
         }
     }
 }

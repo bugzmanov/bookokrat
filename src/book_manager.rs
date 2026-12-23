@@ -4,7 +4,7 @@ use epub::doc::EpubDoc;
 use log::{error, info};
 use std::collections::HashMap;
 use std::io::{self, BufReader};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use walkdir::WalkDir;
 
@@ -19,7 +19,10 @@ pub enum LibraryMode {
 
 pub struct BookManager {
     root_directory: String,
+    root_canonical: Option<PathBuf>,
     scan_directory: String,
+    /// Folders entered below the root, outermost first; the last is `scan_directory`.
+    trail: Vec<String>,
     pub(crate) settings: RuntimeSettings,
     #[cfg(feature = "pdf")]
     pub supports_graphics: bool,
@@ -62,7 +65,9 @@ impl BookManager {
 
         Self {
             scan_directory: scan_directory.clone(),
+            root_canonical: std::fs::canonicalize(&scan_directory).ok(),
             root_directory: scan_directory,
+            trail: Vec::new(),
             settings: settings,
             #[cfg(feature = "pdf")]
             supports_graphics: false,
@@ -79,7 +84,9 @@ impl BookManager {
 
         Self {
             scan_directory: scan_directory.clone(),
+            root_canonical: std::fs::canonicalize(&scan_directory).ok(),
             root_directory: scan_directory,
+            trail: Vec::new(),
             settings: settings,
             #[cfg(feature = "pdf")]
             supports_graphics: false,
@@ -103,11 +110,67 @@ impl BookManager {
         self.current_state().is_calibre_mode()
     }
 
+    pub fn root_directory(&self) -> &str {
+        &self.root_directory
+    }
+
+    pub fn current_directory(&self) -> &str {
+        &self.scan_directory
+    }
+
+    /// Whether `directory` is the library root, however it is spelled.
+    pub fn is_root(&self, directory: &str) -> bool {
+        directory == self.root_directory
+            || self.root_canonical.as_ref().is_some_and(|root| {
+                std::fs::canonicalize(directory).is_ok_and(|directory| directory == *root)
+            })
+    }
+
     pub fn navigate_to(&mut self, destination: &str) {
+        if self.is_root(destination) {
+            self.trail.clear();
+            self.scan_directory = self.root_directory.clone();
+            return;
+        }
+        if let Some(depth) = self.trail.iter().position(|dir| dir == destination) {
+            self.trail.truncate(depth + 1);
+        } else if let Some(trail) = self.trail_from_root(destination) {
+            self.trail = trail;
+        } else {
+            // Reached through a link that leaves the root: go back to where we came from.
+            self.trail.push(destination.to_string());
+        }
         self.states
             .entry(destination.to_string())
             .or_insert_with(|| DirectoryState::new_with_directory(destination));
         self.scan_directory = destination.to_string();
+    }
+
+    /// The folders from the root down to `destination`, when it lies below the root.
+    fn trail_from_root(&self, destination: &str) -> Option<Vec<String>> {
+        let mut trail = vec![destination.to_string()];
+        for dir in Path::new(destination).ancestors().skip(1) {
+            let dir = dir.to_str()?;
+            if self.is_root(dir) {
+                trail.reverse();
+                return Some(trail);
+            }
+            trail.push(dir.to_string());
+        }
+        None
+    }
+
+    /// The path the current folder lists a book under, given a path it was
+    /// opened with before and, when known, its absolute path.
+    pub fn listed_path(&self, path: &str, absolute_path: Option<&str>) -> Option<String> {
+        if self.contains_book(path) {
+            return Some(path.to_string());
+        }
+        let directory = std::fs::canonicalize(&self.scan_directory).ok()?;
+        let relative = Path::new(absolute_path?).strip_prefix(directory).ok()?;
+        let listed = Path::new(&self.scan_directory).join(relative);
+        let listed = listed.to_str()?;
+        self.contains_book(listed).then(|| listed.to_string())
     }
 
     #[cfg(test)]
@@ -124,12 +187,12 @@ impl BookManager {
     }
 
     fn back_entry(&self) -> Option<BookInfo> {
-        if self.scan_directory == self.root_directory {
-            return None;
-        }
-        let parent = Path::new(&self.scan_directory).parent()?;
+        let parent = match self.trail.len().checked_sub(1)? {
+            0 => &self.root_directory,
+            depth => &self.trail[depth - 1],
+        };
         Some(BookInfo {
-            path: parent.to_str()?.to_string(),
+            path: parent.clone(),
             display_name: "← Go Back".to_string(),
             format: BookFormat::Dir,
         })
@@ -498,6 +561,10 @@ impl BookManager {
         #[cfg(not(feature = "pdf"))]
         {
             books = self.current_state().books.clone();
+        }
+
+        if !settings.show_folders {
+            books.retain(|book| book.format != BookFormat::Dir);
         }
 
         if settings.book_sort_order == BookSortOrder::ByType {
@@ -1340,5 +1407,105 @@ mod tests {
             Some(temp_dir.path().to_str().unwrap()),
             "go-back entry must still be present after refresh_books()"
         );
+    }
+
+    fn manager_for(directory: &str) -> BookManager {
+        BookManager::new_with_directory(
+            directory,
+            RuntimeSettings::in_memory(crate::settings::Settings::default()),
+        )
+    }
+
+    fn has_back_entry(manager: &BookManager) -> bool {
+        manager
+            .get_books()
+            .first()
+            .is_some_and(|entry| entry.display_name == "← Go Back")
+    }
+
+    #[test]
+    fn folders_are_listed_only_when_the_setting_is_on() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::create_dir_all(temp_dir.path().join("subdir")).unwrap();
+        fs::write(temp_dir.path().join("novel.epub"), b"fake").unwrap();
+        let listed = |show_folders: bool| -> Vec<String> {
+            let settings = RuntimeSettings::in_memory(crate::settings::Settings {
+                show_folders,
+                ..crate::settings::Settings::default()
+            });
+            BookManager::new_with_directory(temp_dir.path().to_str().unwrap(), settings)
+                .get_books()
+                .into_iter()
+                .map(|entry| entry.display_name)
+                .collect()
+        };
+
+        assert_eq!(listed(false), ["novel"]);
+        assert_eq!(listed(true), ["novel", "subdir/"]);
+    }
+
+    #[test]
+    fn root_is_recognised_however_it_is_spelled() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().to_str().unwrap();
+        fs::create_dir_all(temp_dir.path().join("subdir")).unwrap();
+
+        let mut manager = manager_for(&format!("{root}/"));
+        manager.navigate_to(&format!("{root}/subdir"));
+        assert!(has_back_entry(&manager));
+
+        manager.navigate_to(&format!("{root}/subdir/.."));
+
+        assert_eq!(manager.current_directory(), format!("{root}/"));
+        assert!(
+            !has_back_entry(&manager),
+            "the root has nowhere to go back to"
+        );
+    }
+
+    #[test]
+    fn go_back_walks_up_one_folder_at_a_time_after_a_deep_jump() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().to_str().unwrap();
+        fs::create_dir_all(temp_dir.path().join("outer/inner")).unwrap();
+
+        let mut manager = manager_for(root);
+        manager.navigate_to(&format!("{root}/outer/inner"));
+        assert_eq!(manager.get_books()[0].path, format!("{root}/outer"));
+
+        manager.navigate_to(&format!("{root}/outer"));
+        assert_eq!(manager.get_books()[0].path, root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_back_from_a_linked_folder_returns_to_where_it_was_entered() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("lib");
+        let outside = temp_dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let mut manager = manager_for(root.to_str().unwrap());
+        let linked = fs::canonicalize(root.join("link")).unwrap();
+        manager.navigate_to(linked.to_str().unwrap());
+
+        assert_eq!(manager.get_books()[0].path, root.to_str().unwrap());
+    }
+
+    #[test]
+    fn listed_path_finds_a_book_by_its_absolute_path() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("novel.epub"), b"fake").unwrap();
+        let spelling = format!("{}/.", temp_dir.path().display());
+        let manager = manager_for(&spelling);
+        let absolute = fs::canonicalize(temp_dir.path().join("novel.epub")).unwrap();
+
+        assert_eq!(
+            manager.listed_path("elsewhere/novel.epub", absolute.to_str()),
+            Some(format!("{spelling}/novel.epub"))
+        );
+        assert_eq!(manager.listed_path("elsewhere/novel.epub", None), None);
     }
 }
