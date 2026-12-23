@@ -676,44 +676,54 @@ impl MarkdownTextReader {
         self.clamp_column_to_line_length();
     }
 
-    fn normal_mode_full_page_start_and_step(&self, screen_height: usize) -> (usize, usize) {
-        let line = self.normal_mode.cursor.line;
-        if !self.dual.active {
-            return (line, screen_height.saturating_sub(1));
+    /// Turn a dual-column page and keep the cursor at the same place on it. The
+    /// cursor never leaves the new spread, so it cannot pull the view off it.
+    fn normal_mode_dual_turn_page(&mut self, forward: bool) {
+        let spread_lines = 2 * self.dual.page_height;
+        if spread_lines == 0 {
+            return;
         }
-        let height = self.dual.page_height;
-        let cursor_visible = Self::dual_line_to_vrow_for(line, height, self.dual.stride)
-            .is_some_and(|row| (self.dual.vtop..self.dual.vtop + height).contains(&row));
-        // A shallow or resized viewport can have a cursor outside its visible
-        // spread. Turn from the visible text rather than skipping that spread.
-        let start = if cursor_visible {
-            line
+        let old_vtop = self.dual.vtop;
+        self.dual_turn_page(forward);
+
+        let max_line = self.raw_text_lines.len().saturating_sub(1);
+        let first = self.dual.vtop / self.dual.stride * spread_lines;
+        let last = (first + spread_lines - 1).min(max_line);
+        let target = if self.dual.vtop != old_vtop {
+            (first + self.normal_mode.cursor.line % spread_lines).min(last)
+        } else if forward {
+            last
         } else {
-            self.scroll_offset
+            first
         };
-        // The viewport includes a separator, but the cursor counts body lines
-        // only. Two pages of body lines keep the cursor in the same column.
-        (start, height * 2)
+
+        let valid = |line: &usize| !self.should_skip_line(*line);
+        let after = (target..=last).find(valid);
+        let before = (first..=target).rev().find(valid);
+        let line = if forward {
+            after.or(before)
+        } else {
+            before.or(after)
+        };
+        self.normal_mode.cursor.line = line.unwrap_or(target);
+        self.clamp_column_to_line_length();
     }
 
     pub fn normal_mode_full_page_down(&mut self, screen_height: usize) {
         if !self.normal_mode.active {
             return;
         }
-        let (start, scroll_amount) = self.normal_mode_full_page_start_and_step(screen_height);
+        if self.dual.active {
+            self.normal_mode_dual_turn_page(true);
+            return;
+        }
+        let scroll_amount = screen_height.saturating_sub(1);
         let max_line = self.raw_text_lines.len().saturating_sub(1);
-        let mut new_line = (start + scroll_amount).min(max_line);
+        let mut new_line = (self.normal_mode.cursor.line + scroll_amount).min(max_line);
         // Skip image lines
         new_line = self.find_next_valid_line(new_line, 1);
         self.normal_mode.cursor.line = new_line;
-        if self.dual.active {
-            self.scroll_full_screen_down(screen_height);
-            // Keep the cursor visible without applying an extra scroll margin.
-            self.ensure_dual_line_visible(new_line, 0);
-        } else {
-            self.scroll_offset =
-                (self.scroll_offset + scroll_amount).min(self.get_max_scroll_offset());
-        }
+        self.scroll_offset = (self.scroll_offset + scroll_amount).min(self.get_max_scroll_offset());
 
         self.clamp_column_to_line_length();
     }
@@ -722,17 +732,16 @@ impl MarkdownTextReader {
         if !self.normal_mode.active {
             return;
         }
-        let (start, scroll_amount) = self.normal_mode_full_page_start_and_step(screen_height);
-        let mut new_line = start.saturating_sub(scroll_amount);
+        if self.dual.active {
+            self.normal_mode_dual_turn_page(false);
+            return;
+        }
+        let scroll_amount = screen_height.saturating_sub(1);
+        let mut new_line = self.normal_mode.cursor.line.saturating_sub(scroll_amount);
         // Skip image lines
         new_line = self.find_next_valid_line(new_line, -1);
         self.normal_mode.cursor.line = new_line;
-        if self.dual.active {
-            self.scroll_full_screen_up(screen_height);
-            self.ensure_dual_line_visible(new_line, 0);
-        } else {
-            self.scroll_offset = self.scroll_offset.saturating_sub(scroll_amount);
-        }
+        self.scroll_offset = self.scroll_offset.saturating_sub(scroll_amount);
 
         self.clamp_column_to_line_length();
     }
