@@ -2,6 +2,7 @@ use crate::parsing::html_to_markdown::{HtmlTitlePreference, extract_html_title};
 use crate::settings::{BookSortOrder, RuntimeSettings};
 use epub::doc::EpubDoc;
 use log::{error, info};
+use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::path::{Component, Path};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -17,13 +18,19 @@ pub enum LibraryMode {
 }
 
 pub struct BookManager {
-    pub books: Vec<BookInfo>,
+    root_directory: String,
     scan_directory: String,
     pub(crate) settings: RuntimeSettings,
-    pub library_mode: LibraryMode,
-    pending_scan: Option<Receiver<io::Result<Vec<BookInfo>>>>,
     #[cfg(feature = "pdf")]
     pub supports_graphics: bool,
+    states: HashMap<String, DirectoryState>,
+}
+
+struct DirectoryState {
+    scan_directory: String,
+    books: Vec<BookInfo>,
+    pending_scan: Option<Receiver<io::Result<Vec<BookInfo>>>>,
+    library_mode: LibraryMode,
 }
 
 /// Format of a book file
@@ -35,6 +42,7 @@ pub enum BookFormat {
     Pdf,
     #[cfg(feature = "pdf")]
     Djvu,
+    Dir,
 }
 
 #[derive(Clone)]
@@ -46,235 +54,96 @@ pub struct BookInfo {
 
 impl BookManager {
     pub fn new_with_directory(directory: &str, settings: RuntimeSettings) -> Self {
-        let mut manager = Self::without_books(directory, settings);
-        manager.books =
-            Self::scan(&manager.scan_directory, manager.library_mode).unwrap_or_default();
-        manager
-    }
-
-    /// Like `new_with_directory`, but scans on a background thread so a large
-    /// library doesn't delay startup. `poll_scan` applies the result.
-    pub fn new_with_directory_in_background(directory: &str, settings: RuntimeSettings) -> Self {
-        let mut manager = Self::without_books(directory, settings);
-        let (tx, rx) = mpsc::channel();
-        let scan_directory = manager.scan_directory.clone();
-        let library_mode = manager.library_mode;
-        let spawned = std::thread::Builder::new()
-            .name("library-scan".to_string())
-            .spawn(move || {
-                let _ = tx.send(Self::scan(&scan_directory, library_mode));
-            });
-        match spawned {
-            Ok(_) => manager.pending_scan = Some(rx),
-            Err(e) => {
-                error!("Failed to spawn library scan thread, scanning synchronously: {e}");
-                manager.books =
-                    Self::scan(&manager.scan_directory, manager.library_mode).unwrap_or_default();
-            }
-        }
-        manager
-    }
-
-    fn without_books(directory: &str, settings: RuntimeSettings) -> Self {
+        let state = DirectoryState::new_with_directory(directory);
         let scan_directory = directory.to_string();
-        let library_mode = if Self::is_calibre_library(&scan_directory) {
-            info!("Detected Calibre library at {scan_directory}");
-            LibraryMode::Calibre
-        } else {
-            LibraryMode::Standard
-        };
+
+        let mut states = HashMap::new();
+        states.insert(scan_directory.clone(), state);
+
         Self {
-            books: Vec::new(),
-            scan_directory,
-            settings,
-            library_mode,
-            pending_scan: None,
+            scan_directory: scan_directory.clone(),
+            root_directory: scan_directory,
+            settings: settings,
             #[cfg(feature = "pdf")]
             supports_graphics: false,
+            states,
         }
     }
 
-    fn scan(dir: &str, library_mode: LibraryMode) -> io::Result<Vec<BookInfo>> {
-        let mut books = match library_mode {
-            LibraryMode::Calibre => Self::discover_books_in_calibre_library(dir),
-            LibraryMode::Standard => Self::discover_books_in_dir(dir)?,
-        };
-        books.sort_by(|a, b| {
-            a.display_name
-                .to_lowercase()
-                .cmp(&b.display_name.to_lowercase())
-        });
-        Ok(books)
+    pub fn new_with_directory_in_background(directory: &str, settings: RuntimeSettings) -> Self {
+        let state = DirectoryState::new_with_directory_in_background(directory);
+        let scan_directory = directory.to_string();
+
+        let mut states = HashMap::new();
+        states.insert(scan_directory.clone(), state);
+
+        Self {
+            scan_directory: scan_directory.clone(),
+            root_directory: scan_directory,
+            settings: settings,
+            #[cfg(feature = "pdf")]
+            supports_graphics: false,
+            states,
+        }
     }
 
-    pub fn is_scanning(&self) -> bool {
-        self.pending_scan.is_some()
+    pub fn set_books(&mut self, books: Vec<BookInfo>) {
+        self.current_state_mut().books = books;
     }
 
-    /// Applies a finished background scan. Returns `None` while no result is available.
-    pub fn poll_scan(&mut self) -> Option<io::Result<()>> {
-        let result = match self.pending_scan.as_ref()?.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err(io::Error::other(
-                "library scan thread exited without a result",
-            )),
-        };
-        self.pending_scan = None;
-        Some(result.map(|books| self.books = books))
+    fn current_state(&self) -> &DirectoryState {
+        self.states.get(&self.scan_directory).unwrap()
     }
 
-    /// Enters the scanning state with a scan the caller finishes by sending its result.
-    #[cfg(test)]
-    pub(crate) fn start_controlled_scan(&mut self) -> mpsc::Sender<io::Result<Vec<BookInfo>>> {
-        let (tx, rx) = mpsc::channel();
-        self.pending_scan = Some(rx);
-        tx
-    }
-
-    fn is_calibre_library(dir: &str) -> bool {
-        Path::new(dir).join("metadata.db").exists()
+    fn current_state_mut(&mut self) -> &mut DirectoryState {
+        self.states.get_mut(&self.scan_directory).unwrap()
     }
 
     pub fn is_calibre_mode(&self) -> bool {
-        self.library_mode == LibraryMode::Calibre
+        self.current_state().is_calibre_mode()
     }
 
-    fn discover_books_in_dir(dir: &str) -> io::Result<Vec<BookInfo>> {
-        let entries = std::fs::read_dir(dir).inspect_err(|e| {
-            error!("Failed to read directory {dir}: {e}");
-        })?;
-        Ok(entries
-            .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                let path_str = path.to_str()?.to_string();
-                let format = Self::detect_format(&path_str)?;
-                let display_name = Self::extract_display_name(&path_str);
-                Some(BookInfo {
-                    path: path_str,
-                    display_name,
-                    format,
-                })
-            })
-            .collect())
+    pub fn navigate_to(&mut self, destination: &str) {
+        self.states
+            .entry(destination.to_string())
+            .or_insert_with(|| DirectoryState::new_with_directory(destination));
+        self.scan_directory = destination.to_string();
     }
 
-    fn calibre_book_format(path: &str) -> Option<BookFormat> {
-        Self::detect_format(path).filter(|format| *format != BookFormat::Html)
+    #[cfg(test)]
+    pub(crate) fn start_controlled_scan(&mut self) -> mpsc::Sender<io::Result<Vec<BookInfo>>> {
+        self.current_state_mut().start_controlled_scan()
     }
 
-    fn discover_books_in_calibre_library(dir: &str) -> Vec<BookInfo> {
-        let start = std::time::Instant::now();
-        let mut books = Vec::new();
-        let mut files_visited: u64 = 0;
+    pub fn poll_scan(&mut self) -> Option<io::Result<()>> {
+        self.current_state_mut().poll_scan()
+    }
 
-        // Without a limit, WalkDir would descend into temp_images/, .git/, cloud-synced
-        // dirs, etc., which can stall or take minutes on large filesystems.
-        let mut last_log_time = start;
-        for entry in WalkDir::new(dir)
-            .max_depth(CALIBRE_MAX_DEPTH)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-        {
-            files_visited += 1;
-            let now = std::time::Instant::now();
-            if now.duration_since(last_log_time).as_secs() >= 5 {
-                info!(
-                    "Calibre scan in progress: {} books found so far, {} files visited ({:.1}s elapsed)",
-                    books.len(),
-                    files_visited,
-                    now.duration_since(start).as_secs_f64()
-                );
-                last_log_time = now;
-            }
+    pub fn is_scanning(&self) -> bool {
+        self.current_state().is_scanning()
+    }
 
-            let path = entry.path();
-            let path_str = match path.to_str() {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-
-            let Some(format) = Self::calibre_book_format(&path_str) else {
-                continue;
-            };
-
-            let display_name = path
-                .parent()
-                .and_then(Self::parse_calibre_opf)
-                .unwrap_or_else(|| Self::extract_display_name(&path_str));
-
-            books.push(BookInfo {
-                path: path_str,
-                display_name,
-                format,
-            });
+    fn back_entry(&self) -> Option<BookInfo> {
+        if self.scan_directory == self.root_directory {
+            return None;
         }
-
-        info!(
-            "Calibre library scan: {} books found, {} files visited in {:.2}s",
-            books.len(),
-            files_visited,
-            start.elapsed().as_secs_f64()
-        );
-
-        books
-    }
-
-    fn parse_calibre_opf(book_dir: &Path) -> Option<String> {
-        let opf_path = book_dir.join("metadata.opf");
-        let content = std::fs::read_to_string(&opf_path).ok()?;
-        let doc = roxmltree::Document::parse(&content).ok()?;
-
-        let mut title: Option<String> = None;
-        let mut author: Option<String> = None;
-
-        for node in doc.descendants() {
-            if node.tag_name().name() == "title" && title.is_none() {
-                title = node.text().map(|s| s.trim().to_string());
-            }
-            if node.tag_name().name() == "creator" && author.is_none() {
-                author = node.text().map(|s| s.trim().to_string());
-            }
-            if title.is_some() && author.is_some() {
-                break;
-            }
-        }
-
-        let title = title?;
-        Some(match author {
-            Some(a) if !a.is_empty() => format!("{title} - {a}"),
-            _ => title,
+        let parent = Path::new(&self.scan_directory).parent()?;
+        Some(BookInfo {
+            path: parent.to_str()?.to_string(),
+            display_name: "← Go Back".to_string(),
+            format: BookFormat::Dir,
         })
     }
 
-    fn extract_display_name(file_path: &str) -> String {
-        let path = Path::new(file_path);
-
-        // For HTML files, preserve the full filename with extension
-        if let Some(extension) = path.extension()
-            && (extension == "html" || extension == "htm")
-        {
-            return path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-        }
-
-        // For other files (like EPUB), remove the extension
-        path.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
-    }
-
     pub fn get_book_info(&self, index: usize) -> Option<&BookInfo> {
-        self.books.get(index)
+        self.current_state().books.get(index)
     }
 
     pub fn get_book_by_path(&self, path: &str) -> Option<&BookInfo> {
-        self.books.iter().find(|book| book.path == path)
+        self.current_state()
+            .books
+            .iter()
+            .find(|book| book.path == path)
     }
 
     pub fn load_epub(&self, path: &str) -> Result<EpubDoc<BufReader<std::fs::File>>, String> {
@@ -598,11 +467,7 @@ impl BookManager {
     }
 
     pub fn refresh_books(&mut self) {
-        // A synchronous rescan supersedes a background scan still in flight.
-        self.pending_scan = None;
-        if let Ok(books) = Self::scan(&self.scan_directory, self.library_mode) {
-            self.books = books;
-        }
+        self.current_state_mut().refresh_books();
     }
 
     /// Refresh and get filtered books list
@@ -618,6 +483,7 @@ impl BookManager {
         {
             if !settings.pdf_enabled || !self.supports_graphics {
                 books = self
+                    .current_state()
                     .books
                     .iter()
                     .filter(|book| {
@@ -626,12 +492,12 @@ impl BookManager {
                     .cloned()
                     .collect();
             } else {
-                books = self.books.clone();
+                books = self.current_state().books.clone();
             }
         }
         #[cfg(not(feature = "pdf"))]
         {
-            books = self.books.clone();
+            books = self.current_state().books.clone();
         }
 
         if settings.book_sort_order == BookSortOrder::ByType {
@@ -644,6 +510,7 @@ impl BookManager {
                         BookFormat::Djvu => 0,
                         BookFormat::Epub => 1,
                         BookFormat::Html => 2,
+                        BookFormat::Dir => 3,
                     }
                 };
                 type_order(&a.format)
@@ -656,58 +523,52 @@ impl BookManager {
             });
         }
 
+        if let Some(back_entry) = self.back_entry() {
+            books.insert(0, back_entry);
+        }
+
         books
     }
 
     pub fn find_book_index_by_path(&self, path: &str) -> Option<usize> {
-        self.books.iter().position(|book| book.path == path)
+        self.current_state()
+            .books
+            .iter()
+            .position(|book| book.path == path)
     }
 
     /// Whether the library lists `path`. While a background scan is running,
     /// the scan's own rules are applied to `path` instead of waiting for it.
     pub fn contains_book(&self, path: &str) -> bool {
-        if !self.is_scanning() {
-            return self.books.iter().any(|book| book.path == path);
+        self.current_state().contains_book(path)
+    }
+
+    pub fn is_within_current_library(&self, path: &str) -> bool {
+        let lib_path = Path::new(self.root_directory.as_str());
+        let path = Path::new(path);
+
+        match (std::path::absolute(lib_path), std::path::absolute(path)) {
+            (Ok(lib_path), Ok(path)) => path.exists() && path.starts_with(lib_path),
+            _ => false,
         }
-        let scan_dir = Path::new(&self.scan_directory);
-        let candidate = Path::new(path);
-        match self.library_mode {
-            LibraryMode::Standard => {
-                Self::detect_format(path).is_some()
-                    && candidate
-                        .file_name()
-                        .is_some_and(|name| scan_dir.join(name).to_str() == Some(path))
-                    && candidate.symlink_metadata().is_ok()
-            }
-            // WalkDir doesn't follow symlinks, so every directory below the
-            // library root must be a real one.
-            LibraryMode::Calibre => {
-                Self::calibre_book_format(path).is_some()
-                    && candidate.strip_prefix(scan_dir).is_ok_and(|relative| {
-                        (1..=CALIBRE_MAX_DEPTH).contains(&relative.components().count())
-                            && relative
-                                .components()
-                                .all(|component| matches!(component, Component::Normal(_)))
-                            && scan_dir.join(relative).to_str() == Some(path)
-                    })
-                    && candidate
-                        .ancestors()
-                        .skip(1)
-                        .take_while(|dir| *dir != scan_dir)
-                        .all(|dir| {
-                            dir.symlink_metadata()
-                                .is_ok_and(|metadata| metadata.is_dir())
-                        })
-                    && candidate
-                        .symlink_metadata()
-                        .is_ok_and(|metadata| metadata.is_file())
-            }
-        }
+    }
+
+    /// Get the format of a book by path
+    pub fn get_format(&self, path: &str) -> Option<BookFormat> {
+        self.current_state()
+            .books
+            .iter()
+            .find(|book| book.path == path)
+            .map(|book| book.format)
     }
 
     /// Detect format from file extension (for files not in the managed list)
     pub fn detect_format(path: &str) -> Option<BookFormat> {
         let path = Path::new(path);
+        if path.is_dir() {
+            return Some(BookFormat::Dir);
+        }
+
         let ext = path.extension()?.to_str()?.to_lowercase();
         match ext.as_str() {
             "epub" => Some(BookFormat::Epub),
@@ -718,6 +579,10 @@ impl BookManager {
             "djvu" | "djv" => Some(BookFormat::Djvu),
             _ => None,
         }
+    }
+
+    fn calibre_book_format(path: &str) -> Option<BookFormat> {
+        Self::detect_format(path).filter(|format| *format != BookFormat::Html)
     }
 
     /// Detect format from leading bytes, for input without a file name (stdin, pipes)
@@ -761,6 +626,299 @@ impl BookFormat {
             BookFormat::Pdf => "pdf",
             #[cfg(feature = "pdf")]
             BookFormat::Djvu => "djvu",
+            BookFormat::Dir => "",
+        }
+    }
+}
+
+impl DirectoryState {
+    pub fn new_with_directory(directory: &str) -> Self {
+        let mut state = Self::without_books(directory);
+        state.books = Self::scan(&state.scan_directory, state.library_mode).unwrap_or_default();
+        state
+    }
+
+    /// Like `new_with_directory`, but scans on a background thread so a large
+    /// library doesn't delay startup. `poll_scan` applies the result.
+    pub fn new_with_directory_in_background(directory: &str) -> Self {
+        let mut state = Self::without_books(directory);
+        let (tx, rx) = mpsc::channel();
+        let scan_directory = state.scan_directory.clone();
+        let library_mode = state.library_mode;
+        let spawned = std::thread::Builder::new()
+            .name("library-scan".to_string())
+            .spawn(move || {
+                let _ = tx.send(Self::scan(&scan_directory, library_mode));
+            });
+        match spawned {
+            Ok(_) => state.pending_scan = Some(rx),
+            Err(e) => {
+                error!("Failed to spawn library scan thread, scanning synchronously: {e}");
+                state.books =
+                    Self::scan(&state.scan_directory, state.library_mode).unwrap_or_default();
+            }
+        }
+        state
+    }
+
+    /// Whether the library lists `path`. While a background scan is running,
+    /// the scan's own rules are applied to `path` instead of waiting for it.
+    fn contains_book(&self, path: &str) -> bool {
+        if !self.is_scanning() {
+            return self.books.iter().any(|book| book.path == path);
+        }
+        let scan_dir = Path::new(&self.scan_directory);
+        let candidate = Path::new(path);
+        match self.library_mode {
+            LibraryMode::Standard => {
+                BookManager::detect_format(path).is_some()
+                    && candidate
+                        .file_name()
+                        .is_some_and(|name| scan_dir.join(name).to_str() == Some(path))
+                    && candidate.symlink_metadata().is_ok()
+            }
+            // WalkDir doesn't follow symlinks, so every directory below the
+            // library root must be a real one.
+            LibraryMode::Calibre => {
+                BookManager::calibre_book_format(path).is_some()
+                    && candidate.strip_prefix(scan_dir).is_ok_and(|relative| {
+                        (1..=CALIBRE_MAX_DEPTH).contains(&relative.components().count())
+                            && relative
+                                .components()
+                                .all(|component| matches!(component, Component::Normal(_)))
+                            && scan_dir.join(relative).to_str() == Some(path)
+                    })
+                    && candidate
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|dir| *dir != scan_dir)
+                        .all(|dir| {
+                            dir.symlink_metadata()
+                                .is_ok_and(|metadata| metadata.is_dir())
+                        })
+                    && candidate
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_file())
+            }
+        }
+    }
+
+    fn without_books(directory: &str) -> Self {
+        let scan_directory = directory.to_string();
+        let library_mode = if Self::is_calibre_library(&scan_directory) {
+            info!("Detected Calibre library at {scan_directory}");
+            LibraryMode::Calibre
+        } else {
+            LibraryMode::Standard
+        };
+        Self {
+            books: Vec::new(),
+            scan_directory,
+            library_mode,
+            pending_scan: None,
+        }
+    }
+
+    fn scan(dir: &str, library_mode: LibraryMode) -> io::Result<Vec<BookInfo>> {
+        let mut books = match library_mode {
+            LibraryMode::Calibre => Self::discover_books_in_calibre_library(dir),
+            LibraryMode::Standard => Self::discover_books_in_dir(dir)?,
+        };
+        books.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+        });
+        Ok(books)
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.pending_scan.is_some()
+    }
+
+    /// Applies a finished background scan. Returns `None` while no result is available.
+    pub fn poll_scan(&mut self) -> Option<io::Result<()>> {
+        let result = match self.pending_scan.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(io::Error::other(
+                "library scan thread exited without a result",
+            )),
+        };
+        self.pending_scan = None;
+        Some(result.map(|books| self.books = books))
+    }
+
+    /// Enters the scanning state with a scan the caller finishes by sending its result.
+    #[cfg(test)]
+    pub(crate) fn start_controlled_scan(&mut self) -> mpsc::Sender<io::Result<Vec<BookInfo>>> {
+        let (tx, rx) = mpsc::channel();
+        self.pending_scan = Some(rx);
+        tx
+    }
+
+    fn discover_books_in_calibre_library(dir: &str) -> Vec<BookInfo> {
+        let start = std::time::Instant::now();
+        let mut books = Vec::new();
+        let mut files_visited: u64 = 0;
+
+        // Calibre structure is always: Author/Book Title (id)/file.epub — depth 3 max.
+        // Without a limit, WalkDir would descend into temp_images/, .git/, cloud-synced
+        // dirs, etc., which can stall or take minutes on large filesystems.
+        let mut last_log_time = start;
+        for entry in WalkDir::new(dir)
+            .max_depth(3)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+        {
+            files_visited += 1;
+            let now = std::time::Instant::now();
+            if now.duration_since(last_log_time).as_secs() >= 5 {
+                info!(
+                    "Calibre scan in progress: {} books found so far, {} files visited ({:.1}s elapsed)",
+                    books.len(),
+                    files_visited,
+                    now.duration_since(start).as_secs_f64()
+                );
+                last_log_time = now;
+            }
+
+            let path = entry.path();
+            let path_str = match path.to_str() {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+
+            let format = match BookManager::detect_format(&path_str) {
+                Some(BookFormat::Epub) => Some(BookFormat::Epub),
+                #[cfg(feature = "pdf")]
+                Some(BookFormat::Pdf) => Some(BookFormat::Pdf),
+                #[cfg(feature = "pdf")]
+                Some(BookFormat::Djvu) => Some(BookFormat::Djvu),
+                _ => None,
+            };
+
+            let Some(format) = format else {
+                continue;
+            };
+
+            let display_name = path
+                .parent()
+                .and_then(Self::parse_calibre_opf)
+                .unwrap_or_else(|| Self::extract_display_name(&path_str, false));
+
+            books.push(BookInfo {
+                path: path_str,
+                display_name,
+                format,
+            });
+        }
+
+        info!(
+            "Calibre library scan: {} books found, {} files visited in {:.2}s",
+            books.len(),
+            files_visited,
+            start.elapsed().as_secs_f64()
+        );
+
+        books
+    }
+
+    fn discover_books_in_dir(dir: &str) -> io::Result<Vec<BookInfo>> {
+        let entries = std::fs::read_dir(dir).inspect_err(|e| {
+            error!("Failed to read directory {dir}: {e}");
+        })?;
+        Ok(entries
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let path_str = path.to_str()?.to_string();
+                let format = BookManager::detect_format(&path_str)?;
+
+                let path_str = path.to_str()?.to_string();
+                let display_name = Self::extract_display_name(&path_str, format == BookFormat::Dir);
+
+                Some(BookInfo {
+                    path: path_str,
+                    display_name,
+                    format,
+                })
+            })
+            .collect())
+    }
+
+    fn is_calibre_library(dir: &str) -> bool {
+        Path::new(dir).join("metadata.db").exists()
+    }
+
+    fn is_calibre_mode(&self) -> bool {
+        self.library_mode == LibraryMode::Calibre
+    }
+
+    fn extract_display_name(file_path: &str, is_dir: bool) -> String {
+        let path = Path::new(file_path);
+
+        // For HTML files, preserve the full filename with extension
+        if let Some(extension) = path.extension() {
+            if extension == "html" || extension == "htm" {
+                return path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+            }
+        }
+
+        // Keep the original file name for dirs adding a visual indicator `/`
+        // and for other files (like EPUB), remove the extension
+        if is_dir {
+            let mut name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            name.push('/');
+            name
+        } else {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        }
+    }
+
+    fn parse_calibre_opf(book_dir: &Path) -> Option<String> {
+        let opf_path = book_dir.join("metadata.opf");
+        let content = std::fs::read_to_string(&opf_path).ok()?;
+        let doc = roxmltree::Document::parse(&content).ok()?;
+
+        let mut title: Option<String> = None;
+        let mut author: Option<String> = None;
+
+        for node in doc.descendants() {
+            if node.tag_name().name() == "title" && title.is_none() {
+                title = node.text().map(|s| s.trim().to_string());
+            }
+            if node.tag_name().name() == "creator" && author.is_none() {
+                author = node.text().map(|s| s.trim().to_string());
+            }
+            if title.is_some() && author.is_some() {
+                break;
+            }
+        }
+
+        let title = title?;
+        Some(match author {
+            Some(a) if !a.is_empty() => format!("{title} - {a}"),
+            _ => title,
+        })
+    }
+
+    fn refresh_books(&mut self) {
+        // A synchronous rescan supersedes a background scan still in flight.
+        self.pending_scan = None;
+        if let Ok(books) = Self::scan(&self.scan_directory, self.library_mode) {
+            self.books = books;
         }
     }
 }
@@ -922,7 +1080,11 @@ mod tests {
             ..crate::settings::Settings::default()
         });
         let manager = BookManager::new_with_directory(temp_dir.path().to_str().unwrap(), settings);
-        assert_eq!(manager.books.len(), 3, "all 3 files should be discovered");
+        assert_eq!(
+            manager.current_state().books.len(),
+            3,
+            "all 3 files should be discovered"
+        );
 
         let filtered = manager.get_books();
         let formats: Vec<_> = filtered.iter().map(|b| b.format).collect();
@@ -948,7 +1110,11 @@ mod tests {
 
         let settings = RuntimeSettings::in_memory(crate::settings::Settings::default());
         let manager = BookManager::new_with_directory(temp_dir.path().to_str().unwrap(), settings);
-        assert_eq!(manager.books.len(), 3, "all 3 files should be discovered");
+        assert_eq!(
+            manager.current_state().books.len(),
+            3,
+            "all 3 files should be discovered"
+        );
 
         // pdf_enabled is true (default) — simulating a user who has never toggled the setting.
         // But the terminal doesn't support graphics, so PDFs/DJVUs should still be hidden.
@@ -1059,9 +1225,8 @@ mod tests {
     /// than after the scan of `dir` has finished.
     fn scan_prediction_mismatches(dir: &Path, candidates: &[PathBuf]) -> Vec<String> {
         let dir = dir.to_str().unwrap();
-        let settings = RuntimeSettings::in_memory(crate::settings::Settings::default());
-        let scanned = BookManager::new_with_directory(dir, settings.clone());
-        let mut scanning = BookManager::without_books(dir, settings);
+        let scanned = DirectoryState::new_with_directory(dir);
+        let mut scanning = DirectoryState::without_books(dir);
         let _scan = scanning.start_controlled_scan();
 
         let mut paths: Vec<String> = scanned.books.iter().map(|b| b.path.clone()).collect();
@@ -1125,6 +1290,55 @@ mod tests {
         assert_eq!(
             scan_prediction_mismatches(&lib, &candidates),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn can_navigate_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let child_dir = temp_dir.path().join("subdir");
+        fs::create_dir_all(&child_dir).unwrap();
+        // Create a dummy file so discover_books_in_dir picks it up
+        fs::write(child_dir.join("novel.epub"), b"fake").unwrap();
+
+        let settings = RuntimeSettings::in_memory(crate::settings::Settings {
+            pdf_enabled: false,
+            ..crate::settings::Settings::default()
+        });
+        let mut manager =
+            BookManager::new_with_directory(temp_dir.path().to_str().unwrap(), settings);
+        manager.navigate_to(child_dir.to_str().unwrap());
+
+        let books = manager.get_books();
+        assert_eq!(books.len(), 2, "the go-back entry plus the discovered epub",);
+        assert_eq!(
+            books[0].path,
+            temp_dir.path().to_str().unwrap().to_string(),
+            "Parent path is the first item in the list of books",
+        );
+        assert_eq!(books[0].format, BookFormat::Dir);
+    }
+
+    #[test]
+    fn back_entry_survives_refresh() {
+        let temp_dir = TempDir::new().unwrap();
+        let child_dir = temp_dir.path().join("subdir");
+        fs::create_dir_all(&child_dir).unwrap();
+
+        let settings = RuntimeSettings::in_memory(crate::settings::Settings {
+            pdf_enabled: false,
+            ..crate::settings::Settings::default()
+        });
+        let mut manager =
+            BookManager::new_with_directory(temp_dir.path().to_str().unwrap(), settings);
+        manager.navigate_to(child_dir.to_str().unwrap());
+        manager.refresh_books();
+
+        let books = manager.get_books();
+        assert_eq!(
+            books.first().map(|b| b.path.as_str()),
+            Some(temp_dir.path().to_str().unwrap()),
+            "go-back entry must still be present after refresh_books()"
         );
     }
 }

@@ -849,10 +849,24 @@ impl App {
 
         if auto_load_recent
             && let Some((recent_path, _)) = app.home_bookmarks().get_most_recent()
-            && app.book_manager.contains_book(&recent_path)
             && !Self::blocked_by_no_images(&recent_path)
         {
-            if let Err(e) = app.open_book_for_reading_by_path(&recent_path, None) {
+            // If `recent_path` is in a subdirectory of the current library
+            // navigate to that subdirectory before opening book for reading
+            if !app.book_manager.contains_book(&recent_path)
+                && app.book_manager.is_within_current_library(&recent_path)
+            {
+                let recent_dir = Path::new(&recent_path).parent();
+                if let Some(recent_dir) = recent_dir
+                    && let Some(recent_dir) = recent_dir.to_str()
+                {
+                    app.change_display_dir(recent_dir);
+                }
+            }
+
+            if app.book_manager.contains_book(&recent_path)
+                && let Err(e) = app.open_book_for_reading_by_path(&recent_path, None)
+            {
                 error!("Failed to auto-load most recent book: {e}");
                 app.show_error(format!("Failed to auto-load recent book: {e}"));
             }
@@ -1129,6 +1143,7 @@ impl App {
             BookFormat::Epub | BookFormat::Html => {
                 self.load_epub(&path_owned, skip_bookmarks)?;
             }
+            _ => {}
         }
 
         self.navigation_panel.current_book_path = Some(path_owned);
@@ -4060,6 +4075,10 @@ impl App {
                 self.switch_to_book_list_mode();
                 false
             }
+            NavigationPanelAction::NavigateToDir { dir_path } => {
+                self.change_display_dir(dir_path.as_str());
+                false
+            }
             NavigationPanelAction::NavigateToChapter { href, anchor } => {
                 // Check if this is a PDF navigation
                 #[cfg(feature = "pdf")]
@@ -4146,6 +4165,13 @@ impl App {
                 false
             }
         }
+    }
+
+    fn change_display_dir(&mut self, display_dir: &str) {
+        self.book_manager.navigate_to(display_dir);
+        self.navigation_panel
+            .book_list
+            .set_books(self.book_manager.get_books());
     }
 
     pub fn draw(&mut self, f: &mut ratatui::Frame, fps_counter: &FPSCounter) {
@@ -9246,5 +9272,253 @@ mod tests {
             app.navigation_panel.book_list.selected, open_index,
             "a settings change must not move the book list cursor off the open book"
         );
+    }
+
+    mod auto_load_recent_subdirectory {
+        use super::*;
+        use crate::navigation_panel::NavigationPanelAction;
+        use std::path::PathBuf;
+
+        struct Library {
+            _dir: tempfile::TempDir,
+            root: PathBuf,
+            lib: PathBuf,
+            bookmarks: PathBuf,
+        }
+
+        impl Library {
+            fn sub(&self) -> PathBuf {
+                self.lib.join("sub")
+            }
+
+            fn inner(&self) -> PathBuf {
+                self.sub().join("inner")
+            }
+
+            fn root_book(&self) -> PathBuf {
+                self.lib.join("root_book.epub")
+            }
+
+            fn sub_book(&self) -> PathBuf {
+                self.sub().join("sub_book.epub")
+            }
+
+            fn deep_book(&self) -> PathBuf {
+                self.inner().join("deep_book.epub")
+            }
+
+            fn outside_book(&self) -> PathBuf {
+                self.root.join("lib-other").join("outside.epub")
+            }
+
+            fn new_app(&self, auto_load_recent: bool, cache_name: &str) -> App {
+                App::new_with_config(
+                    Some(self.lib.to_str().unwrap()),
+                    Some(self.bookmarks.to_str().unwrap()),
+                    auto_load_recent,
+                    None,
+                    Some(self.root.join(cache_name)),
+                )
+            }
+        }
+
+        fn setup_library() -> Library {
+            let dir = tempfile::TempDir::new().unwrap();
+            let root = dir.path().to_path_buf();
+            let lib = root.join("lib");
+            let library = Library {
+                lib: lib.clone(),
+                bookmarks: root.join("bookmarks.json"),
+                root,
+                _dir: dir,
+            };
+
+            std::fs::create_dir_all(library.inner()).unwrap();
+            std::fs::create_dir_all(library.outside_book().parent().unwrap()).unwrap();
+            for book in [
+                library.root_book(),
+                library.sub_book(),
+                library.deep_book(),
+                library.outside_book(),
+            ] {
+                create_fake_epub_file(
+                    &book,
+                    &FakeBookConfig {
+                        title: book.file_stem().unwrap().to_string_lossy().into_owned(),
+                        chapter_count: 2,
+                        words_per_chapter: 30,
+                    },
+                )
+                .unwrap();
+            }
+
+            library
+        }
+
+        /// Session 1: reach `book` through the book list like a user would, then quit.
+        fn open_via_book_list(library: &Library, dirs: &[PathBuf], book: &Path) {
+            let mut app = library.new_app(false, "img_cache_session1");
+            for dir in dirs {
+                app.handle_navigation_panel_action(NavigationPanelAction::NavigateToDir {
+                    dir_path: dir.to_str().unwrap().to_string(),
+                });
+            }
+            assert!(
+                app.book_manager.contains_book(book.to_str().unwrap()),
+                "setup: {book:?} must be listed after navigating to {dirs:?}"
+            );
+            app.handle_navigation_panel_action(NavigationPanelAction::SelectBook {
+                book_path: book.to_str().unwrap().to_string(),
+            });
+            assert_eq!(
+                app.navigation_panel.current_book_path.as_deref(),
+                Some(book.to_str().unwrap()),
+                "setup: {book:?} must open in session 1"
+            );
+            app.save_bookmark_with_throttle(true);
+        }
+
+        fn assert_opened(app: &App, book: &Path) {
+            assert_eq!(
+                app.navigation_panel.current_book_path.as_deref(),
+                Some(book.to_str().unwrap()),
+                "most recent book should be auto-loaded"
+            );
+        }
+
+        fn assert_nothing_opened(app: &App) {
+            assert_eq!(
+                app.navigation_panel.current_book_path, None,
+                "no book should be auto-loaded"
+            );
+        }
+
+        /// Both the book manager and the book list panel show `dir`'s contents.
+        fn assert_listing(app: &App, expected_back_target: Option<&Path>, listed: &Path) {
+            let books = app.book_manager.get_books();
+            match expected_back_target {
+                Some(parent) => {
+                    assert_eq!(books[0].display_name, "← Go Back");
+                    assert_eq!(books[0].path, parent.to_str().unwrap());
+                    assert_eq!(
+                        app.navigation_panel
+                            .book_list
+                            .find_book_index_by_path(parent.to_str().unwrap()),
+                        Some(0),
+                        "book list panel should show the Go Back entry"
+                    );
+                }
+                None => assert!(
+                    books.iter().all(|b| b.display_name != "← Go Back"),
+                    "library root should not have a Go Back entry"
+                ),
+            }
+            assert!(
+                app.navigation_panel
+                    .book_list
+                    .find_book_index_by_path(listed.to_str().unwrap())
+                    .is_some(),
+                "book list panel should contain {listed:?}"
+            );
+        }
+
+        fn assert_at_library_root(app: &App, library: &Library) {
+            assert_listing(app, None, &library.root_book());
+        }
+
+        #[test]
+        fn opens_book_in_subdirectory() {
+            let library = setup_library();
+            open_via_book_list(&library, &[library.sub()], &library.sub_book());
+
+            let app = library.new_app(true, "img_cache_session2");
+
+            assert_opened(&app, &library.sub_book());
+            assert_listing(&app, Some(&library.lib), &library.sub_book());
+            assert!(
+                app.navigation_panel
+                    .book_list
+                    .find_book_index_by_path(library.root_book().to_str().unwrap())
+                    .is_none(),
+                "book list panel should no longer show the library root"
+            );
+        }
+
+        #[test]
+        fn opens_book_in_nested_subdirectory() {
+            let library = setup_library();
+            open_via_book_list(
+                &library,
+                &[library.sub(), library.inner()],
+                &library.deep_book(),
+            );
+
+            let app = library.new_app(true, "img_cache_session2");
+
+            assert_opened(&app, &library.deep_book());
+            assert_listing(&app, Some(&library.sub()), &library.deep_book());
+        }
+
+        #[test]
+        fn root_book_still_opens_at_library_root() {
+            let library = setup_library();
+            open_via_book_list(&library, &[], &library.root_book());
+
+            let app = library.new_app(true, "img_cache_session2");
+
+            assert_opened(&app, &library.root_book());
+            assert_at_library_root(&app, &library);
+        }
+
+        #[test]
+        fn missing_book_in_subdirectory_stays_at_root() {
+            let library = setup_library();
+            open_via_book_list(&library, &[library.sub()], &library.sub_book());
+            std::fs::remove_file(library.sub_book()).unwrap();
+
+            let app = library.new_app(true, "img_cache_session2");
+
+            assert_nothing_opened(&app);
+            assert_at_library_root(&app, &library);
+        }
+
+        #[test]
+        fn missing_subdirectory_stays_at_root() {
+            let library = setup_library();
+            open_via_book_list(&library, &[library.sub()], &library.sub_book());
+            std::fs::remove_dir_all(library.sub()).unwrap();
+
+            let app = library.new_app(true, "img_cache_session2");
+
+            assert_nothing_opened(&app);
+            assert_at_library_root(&app, &library);
+        }
+
+        #[test]
+        fn ignores_book_outside_library() {
+            let library = setup_library();
+            {
+                let mut app = library.new_app(false, "img_cache_session1");
+                app.open_book_for_reading_by_path(library.outside_book().to_str().unwrap(), None)
+                    .unwrap();
+                app.save_bookmark_with_throttle(true);
+            }
+
+            let app = library.new_app(true, "img_cache_session2");
+
+            assert_nothing_opened(&app);
+            assert_at_library_root(&app, &library);
+        }
+
+        #[test]
+        fn disabled_auto_load_does_not_navigate() {
+            let library = setup_library();
+            open_via_book_list(&library, &[library.sub()], &library.sub_book());
+
+            let app = library.new_app(false, "img_cache_session2");
+
+            assert_nothing_opened(&app);
+            assert_at_library_root(&app, &library);
+        }
     }
 }
