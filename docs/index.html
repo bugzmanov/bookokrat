@@ -752,18 +752,15 @@
                         <details>
                             <summary>
                                 <span>Linux binary</span>
-                                <span class="install-command">GitHub Releases (musl)</span>
+                                <span class="install-command">GitHub Releases</span>
                             </summary>
                             <div class="install-body">
                                 <ul>
-                                    <li>Prereqs: <code>curl</code> and <code>tar</code>.</li>
-                                    <li>Download and extract (choose your architecture):</li>
-                                    <li><code># x86_64 (Intel/AMD)</code></li>
-                                    <li><code>curl -LO https://github.com/bugzmanov/bookokrat/releases/latest/download/bookokrat-v0.3.4-x86_64-unknown-linux-musl.tar.gz</code></li>
-                                    <li><code>tar -xzf bookokrat-v0.3.4-x86_64-unknown-linux-musl.tar.gz</code></li>
-                                    <li><code># arm64 (AArch64)</code></li>
-                                    <li><code>curl -LO https://github.com/bugzmanov/bookokrat/releases/latest/download/bookokrat-v0.3.4-aarch64-unknown-linux-gnu.tar.gz</code></li>
-                                    <li><code>tar -xzf bookokrat-v0.3.4-aarch64-unknown-linux-gnu.tar.gz</code></li>
+                                    <li>Open the <a href="https://github.com/bugzmanov/bookokrat/releases/latest">latest GitHub release</a> and find the archive for your architecture under Assets.</li>
+                                    <li>x86_64 (Intel/AMD): the file ending in <code>-x86_64-unknown-linux-musl.tar.gz</code>.</li>
+                                    <li>arm64 (AArch64): the file ending in <code>-aarch64-unknown-linux-gnu.tar.gz</code>.</li>
+                                    <li>In the download directory, extract the archive. Replace <code>ARCHIVE</code> with the downloaded filename.</li>
+                                    <li><code>tar -xzf ARCHIVE</code></li>
                                     <li>Install to your <code>PATH</code>:</li>
                                     <li><code>sudo mv bookokrat /usr/local/bin/</code></li>
                                 </ul>
