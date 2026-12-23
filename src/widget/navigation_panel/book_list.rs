@@ -11,6 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub struct BookList {
     pub selected: usize,
@@ -48,6 +49,13 @@ impl BookList {
         } else {
             self.selected = 0;
             self.list_state = ListState::default().with_selected(Some(0)).with_offset(0);
+        }
+        if self.search_state.active {
+            let matches =
+                find_matches_in_text(&self.search_state.query, &self.get_searchable_content());
+            self.search_state.set_matches(matches);
+            // set_matches picks a current match from where the cursor was in the old rows.
+            self.search_state.current_match_index = None;
         }
     }
 
@@ -182,6 +190,37 @@ impl BookList {
         false
     }
 
+    /// The panel title: the path from the library root to the folder shown,
+    /// shortened from the left to fit `room` columns.
+    fn location_title(folders: &[String], room: usize) -> String {
+        const ROOT: &str = "Books";
+        if folders.is_empty() {
+            return ROOT.to_string();
+        }
+        let full = format!("{ROOT}/{}", folders.join("/"));
+        if full.width() <= room {
+            return full;
+        }
+        for kept in (1..=folders.len()).rev() {
+            let tail = format!("…/{}", folders[folders.len() - kept..].join("/"));
+            if tail.width() <= room {
+                return tail;
+            }
+        }
+
+        let mut shortened = String::from("…/");
+        let mut used = shortened.width() + 1;
+        for ch in folders[folders.len() - 1].chars() {
+            used += ch.width().unwrap_or(0);
+            if used > room {
+                break;
+            }
+            shortened.push(ch);
+        }
+        shortened.push('…');
+        shortened
+    }
+
     pub fn render(
         &mut self,
         f: &mut Frame,
@@ -191,6 +230,7 @@ impl BookList {
         current_book_path: Option<&str>,
         is_calibre_mode: bool,
         is_scanning: bool,
+        folders: &[String],
     ) {
         // Get focus-aware colors
         let (text_color, border_color, _bg_color) = palette.get_panel_colors(is_focused);
@@ -340,17 +380,15 @@ impl BookList {
         }
 
         let settings = self.settings.load();
-        let base_title = match (is_calibre_mode, settings.book_sort_order) {
-            (true, BookSortOrder::ByType) => "Books [Calibre] [by type]",
-            (true, BookSortOrder::ByName) => "Books [Calibre]",
-            (false, BookSortOrder::ByType) => "Books [by type]",
-            (false, BookSortOrder::ByName) => "Books",
+        let mode = match (is_calibre_mode, settings.book_sort_order) {
+            (true, BookSortOrder::ByType) => " [Calibre] [by type]",
+            (true, BookSortOrder::ByName) => " [Calibre]",
+            (false, BookSortOrder::ByType) => " [by type]",
+            (false, BookSortOrder::ByName) => "",
         };
-        let title = if is_focused {
-            format!("{base_title} • ")
-        } else {
-            base_title.to_string()
-        };
+        let focus = if is_focused { " • " } else { "" };
+        let room = (area.width as usize).saturating_sub(2 + mode.width() + focus.width());
+        let title = format!("{}{mode}{focus}", Self::location_title(folders, room));
 
         // For the currently open book, keep red color even when selected
         let highlight_style = if Some(self.selected) == current_book_index {
@@ -518,4 +556,94 @@ impl SearchablePanel for BookList {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+
+    fn title(folders: &[&str], room: usize) -> String {
+        let folders: Vec<String> = folders.iter().map(|name| name.to_string()).collect();
+        BookList::location_title(&folders, room)
+    }
+
+    #[test]
+    fn location_title_is_the_path_from_the_library_root() {
+        assert_eq!(title(&[], 40), "Books");
+        assert_eq!(title(&["sci-fi"], 40), "Books/sci-fi");
+        assert_eq!(
+            title(&["sci-fi", "space-opera"], 40),
+            "Books/sci-fi/space-opera"
+        );
+    }
+
+    #[test]
+    fn location_title_drops_leading_folders_to_fit() {
+        let folders = ["programming", "rust", "async"];
+        assert_eq!(title(&folders, 28), "Books/programming/rust/async");
+        assert_eq!(title(&folders, 27), "…/programming/rust/async");
+        assert_eq!(title(&folders, 12), "…/rust/async");
+        assert_eq!(title(&folders, 11), "…/async");
+        assert_eq!(title(&folders, 6), "…/asy…");
+    }
+
+    #[test]
+    fn location_title_measures_wide_characters_by_display_width() {
+        assert_eq!(title(&["сказки"], 12), "Books/сказки");
+        assert_eq!(title(&["漢字漢字"], 13), "…/漢字漢字");
+        assert_eq!(title(&["漢字漢字"], 9), "…/漢字漢…");
+    }
+
+    #[test]
+    fn library_root_title_is_never_shortened() {
+        assert_eq!(title(&[], 2), "Books");
+    }
+
+    fn rows(names: &[&str]) -> Vec<BookInfo> {
+        names
+            .iter()
+            .map(|name| BookInfo {
+                path: format!("/lib/{name}"),
+                display_name: name.to_string(),
+                format: crate::book_manager::BookFormat::Epub,
+            })
+            .collect()
+    }
+
+    fn book_list(names: &[&str]) -> BookList {
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = RuntimeSettings::in_memory(crate::settings::Settings::default());
+        let manager = BookManager::new_with_directory(dir.path().to_str().unwrap(), settings);
+        let mut list = BookList::new(&manager);
+        list.set_books(rows(names));
+        list
+    }
+
+    fn matched_rows(list: &BookList) -> Vec<usize> {
+        let search = list.get_search_state();
+        search.matches.iter().map(|found| found.index).collect()
+    }
+
+    #[test]
+    fn confirmed_search_matches_the_new_rows_after_the_list_changes() {
+        let mut list = book_list(&["alpha/", "sci/", "sci-fi/", "zeta/"]);
+        list.start_search();
+        list.update_search_query("sci");
+        list.confirm_search();
+        assert_eq!(matched_rows(&list), [1, 2]);
+
+        list.set_books(rows(&["← Go Back", "aardvark", "beta", "sci-notes"]));
+
+        assert_eq!(matched_rows(&list), [3]);
+        assert_eq!(
+            list.get_search_state().get_current_match(),
+            None,
+            "no row is the current match until the next jump"
+        );
+        list.next_match();
+        assert_eq!(list.selected, 3);
+
+        list.set_books(rows(&["← Go Back", "aardvark", "beta"]));
+
+        assert_eq!(matched_rows(&list), Vec::<usize>::new());
+        list.next_match();
+        assert_eq!(list.selected, 0, "nothing to jump to");
+    }
+}

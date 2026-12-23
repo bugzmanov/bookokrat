@@ -1216,7 +1216,7 @@ impl App {
             BookFormat::Epub | BookFormat::Html => {
                 self.load_epub(&path_owned, skip_bookmarks)?;
             }
-            _ => {}
+            BookFormat::Dir => anyhow::bail!("Not a book: {}", path),
         }
 
         self.navigation_panel.current_book_path = Some(path_owned);
@@ -4342,10 +4342,21 @@ impl App {
                 return;
             }
         };
+        let left = self.book_manager.current_directory().to_string();
         self.book_manager.navigate_to(&destination);
         self.navigation_panel
             .book_list
             .set_books(self.book_manager.get_books());
+        // Coming back up, the cursor lands on the folder just left.
+        if let Some(index) = self.book_manager.row_leading_to(&left).and_then(|row| {
+            self.navigation_panel
+                .book_list
+                .find_book_index_by_path(&row)
+        }) {
+            self.navigation_panel
+                .book_list
+                .set_selection_to_index(index);
+        }
     }
 
     pub fn draw(&mut self, f: &mut ratatui::Frame, fps_counter: &FPSCounter) {
@@ -10057,6 +10068,41 @@ mod tests {
             );
         }
 
+        fn selected_row(app: &App) -> String {
+            let selected = app.navigation_panel.book_list.selected;
+            app.book_manager.get_books()[selected].display_name.clone()
+        }
+
+        fn enter_row(app: &mut App, display_name: &str) {
+            let row = app
+                .book_manager
+                .get_books()
+                .into_iter()
+                .find(|entry| entry.display_name == display_name)
+                .unwrap_or_else(|| panic!("setup: no row {display_name}"));
+            app.handle_navigation_panel_action(NavigationPanelAction::NavigateToDir {
+                dir_path: row.path,
+            });
+        }
+
+        #[test]
+        fn going_back_puts_the_cursor_on_the_folder_just_left() {
+            let shelf = Shelf::new();
+            std::fs::create_dir_all(shelf.sci_fi().join("space-opera")).unwrap();
+            let spelling = format!("{}/.", shelf.lib.display());
+            let mut app = shelf.launch_spelled(&spelling, &shelf.lib, false);
+
+            enter_row(&mut app, "sci-fi/");
+            assert_eq!(selected_row(&app), "← Go Back");
+            enter_row(&mut app, "space-opera/");
+
+            enter_row(&mut app, "← Go Back");
+            assert_eq!(selected_row(&app), "space-opera/");
+
+            enter_row(&mut app, "← Go Back");
+            assert_eq!(selected_row(&app), "sci-fi/");
+        }
+
         fn lists_folders(app: &App) -> bool {
             app.book_manager
                 .get_books()
@@ -10112,6 +10158,85 @@ mod tests {
                 app.home_bookmarks().file_path(),
                 shelf.paths(&shelf.lib).bookmarks_file.to_str()
             );
+        }
+    }
+
+    mod epub_bundles {
+        use super::*;
+        use crate::navigation_panel::NavigationPanelAction;
+
+        /// An EPUB unpacked into a directory named `*.epub`, the way Apple
+        /// Books exports one.
+        fn unpacked_epub(parent: &Path, name: &str) -> PathBuf {
+            let packed = parent.join("packed.tmp");
+            create_fake_epub_file(
+                &packed,
+                &FakeBookConfig {
+                    title: "Bundle".to_string(),
+                    chapter_count: 2,
+                    words_per_chapter: 30,
+                },
+            )
+            .unwrap();
+            let bundle = parent.join(name);
+            zip::ZipArchive::new(std::fs::File::open(&packed).unwrap())
+                .unwrap()
+                .extract(&bundle)
+                .unwrap();
+            std::fs::remove_file(packed).unwrap();
+            bundle
+        }
+
+        fn app_on(dir: &tempfile::TempDir, lib: &Path) -> App {
+            App::new_with_config(
+                Some(lib.to_str().unwrap()),
+                Some("/dev/null"),
+                false,
+                Some(&dir.path().join("comments")),
+                Some(dir.path().join("images")),
+            )
+        }
+
+        #[test]
+        fn bundle_opens_from_the_book_list() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let lib = dir.path().join("lib");
+            std::fs::create_dir_all(lib.join("plain-folder")).unwrap();
+            let bundle = unpacked_epub(&lib, "Exported From Books.epub");
+            let mut app = app_on(&dir, &lib);
+
+            let rows = app.book_manager.get_books();
+            assert_eq!(
+                rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+                [bundle.to_str().unwrap()],
+                "with folders hidden the bundle is the only row"
+            );
+            app.handle_navigation_panel_action(NavigationPanelAction::SelectBook {
+                book_path: rows[0].path.clone(),
+            });
+
+            assert_eq!(
+                app.navigation_panel.current_book_path.as_deref(),
+                bundle.to_str()
+            );
+            assert!(
+                app.current_book.is_some(),
+                "the bundle is loaded as an EPUB"
+            );
+        }
+
+        #[test]
+        fn plain_folder_is_not_opened_as_a_book() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let lib = dir.path().join("lib");
+            let folder = lib.join("plain-folder");
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut app = app_on(&dir, &lib);
+
+            let opened = app.open_book_for_reading_by_path(folder.to_str().unwrap(), None);
+
+            assert!(opened.is_err());
+            assert_eq!(app.navigation_panel.current_book_path, None);
         }
     }
 }

@@ -68,7 +68,7 @@ impl BookManager {
             root_canonical: std::fs::canonicalize(&scan_directory).ok(),
             root_directory: scan_directory,
             trail: Vec::new(),
-            settings: settings,
+            settings,
             #[cfg(feature = "pdf")]
             supports_graphics: false,
             states,
@@ -87,7 +87,7 @@ impl BookManager {
             root_canonical: std::fs::canonicalize(&scan_directory).ok(),
             root_directory: scan_directory,
             trail: Vec::new(),
-            settings: settings,
+            settings,
             #[cfg(feature = "pdf")]
             supports_graphics: false,
             states,
@@ -116,6 +116,17 @@ impl BookManager {
 
     pub fn current_directory(&self) -> &str {
         &self.scan_directory
+    }
+
+    /// Names of the folders entered below the root, outermost first.
+    pub fn folder_trail(&self) -> Vec<String> {
+        self.trail
+            .iter()
+            .map(|folder| match Path::new(folder).file_name() {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => folder.clone(),
+            })
+            .collect()
     }
 
     /// Whether `directory` is the library root, however it is spelled.
@@ -171,6 +182,22 @@ impl BookManager {
         let listed = Path::new(&self.scan_directory).join(relative);
         let listed = listed.to_str()?;
         self.contains_book(listed).then(|| listed.to_string())
+    }
+
+    /// The folder row of the current listing that leads to `folder`, however
+    /// either of them is spelled.
+    pub fn row_leading_to(&self, folder: &str) -> Option<String> {
+        let folder = std::fs::canonicalize(folder).ok()?;
+        if let Some(row) = self.listed_path(folder.to_str()?, folder.to_str()) {
+            return Some(row);
+        }
+        // Not below the current folder by name: it was entered through a link.
+        self.current_state()
+            .books
+            .iter()
+            .filter(|entry| entry.format == BookFormat::Dir)
+            .find(|entry| std::fs::canonicalize(&entry.path).is_ok_and(|path| path == folder))
+            .map(|entry| entry.path.clone())
     }
 
     #[cfg(test)]
@@ -590,11 +617,25 @@ impl BookManager {
             });
         }
 
+        // Stable, so files keep the order chosen above.
+        books.sort_by(Self::folders_first);
+
         if let Some(back_entry) = self.back_entry() {
             books.insert(0, back_entry);
         }
 
         books
+    }
+
+    /// Orders folders before files, and folders among themselves by name.
+    fn folders_first(a: &BookInfo, b: &BookInfo) -> std::cmp::Ordering {
+        let is_folder = |entry: &BookInfo| entry.format == BookFormat::Dir;
+        // The trailing '/' is decoration: with it "sci-fi/" would sort before "sci/".
+        let name = |entry: &BookInfo| entry.display_name.trim_end_matches('/').to_lowercase();
+        match (is_folder(a), is_folder(b)) {
+            (true, true) => name(a).cmp(&name(b)),
+            (a_is_folder, b_is_folder) => b_is_folder.cmp(&a_is_folder),
+        }
     }
 
     pub fn find_book_index_by_path(&self, path: &str) -> Option<usize> {
@@ -620,22 +661,9 @@ impl BookManager {
         }
     }
 
-    /// Get the format of a book by path
-    pub fn get_format(&self, path: &str) -> Option<BookFormat> {
-        self.current_state()
-            .books
-            .iter()
-            .find(|book| book.path == path)
-            .map(|book| book.format)
-    }
-
     /// Detect format from file extension (for files not in the managed list)
     pub fn detect_format(path: &str) -> Option<BookFormat> {
         let path = Path::new(path);
-        if path.is_dir() {
-            return Some(BookFormat::Dir);
-        }
-
         let ext = path.extension()?.to_str()?.to_lowercase();
         match ext.as_str() {
             "epub" => Some(BookFormat::Epub),
@@ -738,7 +766,7 @@ impl DirectoryState {
         let candidate = Path::new(path);
         match self.library_mode {
             LibraryMode::Standard => {
-                BookManager::detect_format(path).is_some()
+                Self::entry_format(path, candidate.is_dir()).is_some()
                     && candidate
                         .file_name()
                         .is_some_and(|name| scan_dir.join(name).to_str() == Some(path))
@@ -829,12 +857,11 @@ impl DirectoryState {
         let mut books = Vec::new();
         let mut files_visited: u64 = 0;
 
-        // Calibre structure is always: Author/Book Title (id)/file.epub — depth 3 max.
         // Without a limit, WalkDir would descend into temp_images/, .git/, cloud-synced
         // dirs, etc., which can stall or take minutes on large filesystems.
         let mut last_log_time = start;
         for entry in WalkDir::new(dir)
-            .max_depth(3)
+            .max_depth(CALIBRE_MAX_DEPTH)
             .into_iter()
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_file())
@@ -857,16 +884,7 @@ impl DirectoryState {
                 None => continue,
             };
 
-            let format = match BookManager::detect_format(&path_str) {
-                Some(BookFormat::Epub) => Some(BookFormat::Epub),
-                #[cfg(feature = "pdf")]
-                Some(BookFormat::Pdf) => Some(BookFormat::Pdf),
-                #[cfg(feature = "pdf")]
-                Some(BookFormat::Djvu) => Some(BookFormat::Djvu),
-                _ => None,
-            };
-
-            let Some(format) = format else {
+            let Some(format) = BookManager::calibre_book_format(&path_str) else {
                 continue;
             };
 
@@ -898,11 +916,14 @@ impl DirectoryState {
         })?;
         Ok(entries
             .filter_map(|entry| {
-                let path = entry.ok()?.path();
+                let entry = entry.ok()?;
+                let path = entry.path();
                 let path_str = path.to_str()?.to_string();
-                let format = BookManager::detect_format(&path_str)?;
-
-                let path_str = path.to_str()?.to_string();
+                let is_dir = match entry.file_type().ok()? {
+                    file_type if file_type.is_symlink() => path.is_dir(),
+                    file_type => file_type.is_dir(),
+                };
+                let format = Self::entry_format(&path_str, is_dir)?;
                 let display_name = Self::extract_display_name(&path_str, format == BookFormat::Dir);
 
                 Some(BookInfo {
@@ -912,6 +933,16 @@ impl DirectoryState {
                 })
             })
             .collect())
+    }
+
+    /// What a library entry is: a book by its extension, or a folder. A
+    /// directory named `*.epub` is an EPUB bundle, a book like any other.
+    fn entry_format(path: &str, is_dir: bool) -> Option<BookFormat> {
+        match BookManager::detect_format(path) {
+            Some(BookFormat::Epub) => Some(BookFormat::Epub),
+            _ if is_dir => Some(BookFormat::Dir),
+            format => format,
+        }
     }
 
     fn is_calibre_library(dir: &str) -> bool {
@@ -926,14 +957,14 @@ impl DirectoryState {
         let path = Path::new(file_path);
 
         // For HTML files, preserve the full filename with extension
-        if let Some(extension) = path.extension() {
-            if extension == "html" || extension == "htm" {
-                return path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-            }
+        if let Some(extension) = path.extension()
+            && (extension == "html" || extension == "htm")
+        {
+            return path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
         }
 
         // Keep the original file name for dirs adding a visual indicator `/`
@@ -1424,6 +1455,52 @@ mod tests {
     }
 
     #[test]
+    fn detect_format_goes_by_extension_alone() {
+        let temp_dir = TempDir::new().unwrap();
+        let bundle = temp_dir.path().join("Exported From Books.epub");
+        let folder = temp_dir.path().join("plain-folder");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+
+        assert_eq!(
+            BookManager::detect_format(bundle.to_str().unwrap()),
+            Some(BookFormat::Epub)
+        );
+        assert_eq!(BookManager::detect_format(folder.to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn epub_bundle_directory_is_listed_as_a_book() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::create_dir_all(temp_dir.path().join("Exported From Books.epub/META-INF")).unwrap();
+        fs::create_dir_all(temp_dir.path().join("plain-folder")).unwrap();
+        fs::write(temp_dir.path().join("novel.epub"), b"fake").unwrap();
+        let listed = |show_folders: bool| -> Vec<(String, BookFormat)> {
+            let settings = RuntimeSettings::in_memory(crate::settings::Settings {
+                show_folders,
+                ..crate::settings::Settings::default()
+            });
+            BookManager::new_with_directory(temp_dir.path().to_str().unwrap(), settings)
+                .get_books()
+                .into_iter()
+                .map(|entry| (entry.display_name, entry.format))
+                .collect()
+        };
+        let bundle = ("Exported From Books".to_string(), BookFormat::Epub);
+        let novel = ("novel".to_string(), BookFormat::Epub);
+
+        assert_eq!(listed(false), [bundle.clone(), novel.clone()]);
+        assert_eq!(
+            listed(true),
+            [
+                ("plain-folder/".to_string(), BookFormat::Dir),
+                bundle,
+                novel
+            ]
+        );
+    }
+
+    #[test]
     fn folders_are_listed_only_when_the_setting_is_on() {
         let temp_dir = TempDir::new().unwrap();
         fs::create_dir_all(temp_dir.path().join("subdir")).unwrap();
@@ -1441,7 +1518,55 @@ mod tests {
         };
 
         assert_eq!(listed(false), ["novel"]);
-        assert_eq!(listed(true), ["novel", "subdir/"]);
+        assert_eq!(listed(true), ["subdir/", "novel"]);
+    }
+
+    #[test]
+    fn folders_come_first_in_name_order_then_files() {
+        let temp_dir = TempDir::new().unwrap();
+        for folder in ["sci-fi", "Sci", "zebra", "apple"] {
+            fs::create_dir_all(temp_dir.path().join(folder)).unwrap();
+        }
+        for book in ["Zen.epub", "middle.html", "Aardvark.epub"] {
+            fs::write(temp_dir.path().join(book), b"fake").unwrap();
+        }
+        let listed = |book_sort_order: BookSortOrder| -> Vec<String> {
+            let settings = RuntimeSettings::in_memory(crate::settings::Settings {
+                show_folders: true,
+                book_sort_order,
+                ..crate::settings::Settings::default()
+            });
+            BookManager::new_with_directory(temp_dir.path().to_str().unwrap(), settings)
+                .get_books()
+                .into_iter()
+                .map(|entry| entry.display_name)
+                .collect()
+        };
+
+        assert_eq!(
+            listed(BookSortOrder::ByName),
+            [
+                "apple/",
+                "Sci/",
+                "sci-fi/",
+                "zebra/",
+                "Aardvark",
+                "middle.html",
+                "Zen"
+            ]
+        );
+        assert_eq!(
+            listed(BookSortOrder::ByType),
+            [
+                "apple/",
+                "Sci/",
+                "sci-fi/",
+                "zebra/",
+                "Aardvark",
+                "Zen",
+                "middle.html"
+            ]
+        );
     }
 
     #[test]
@@ -1492,6 +1617,33 @@ mod tests {
         manager.navigate_to(linked.to_str().unwrap());
 
         assert_eq!(manager.get_books()[0].path, root.to_str().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row_leading_to_a_folder_is_found_through_a_link() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("lib");
+        let outside = temp_dir.path().join("outside");
+        fs::create_dir_all(root.join("plain")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let manager = manager_for(&format!("{}/.", root.display()));
+
+        let plain = fs::canonicalize(root.join("plain")).unwrap();
+        assert_eq!(
+            manager.row_leading_to(plain.to_str().unwrap()),
+            Some(format!("{}/./plain", root.display()))
+        );
+        let linked = fs::canonicalize(&outside).unwrap();
+        assert_eq!(
+            manager.row_leading_to(linked.to_str().unwrap()),
+            Some(format!("{}/./link", root.display()))
+        );
+        assert_eq!(
+            manager.row_leading_to(temp_dir.path().to_str().unwrap()),
+            None
+        );
     }
 
     #[test]
