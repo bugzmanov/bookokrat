@@ -72,8 +72,8 @@ fn print_toc_items(items: &[TocItem], depth: usize) {
 
 #[cfg(feature = "pdf")]
 fn cmd_print_toc_pdf(file: &str) -> Result<()> {
-    let doc =
-        mupdf::Document::open(file).map_err(|e| anyhow::anyhow!("Failed to open PDF: {e}"))?;
+    let doc = bookokrat::pdf::open_document(Path::new(file))
+        .map_err(|e| anyhow::anyhow!("Failed to open PDF: {e}"))?;
     let page_count = doc
         .page_count()
         .map_err(|e| anyhow::anyhow!("Failed to get page count: {e}"))?;
@@ -128,8 +128,8 @@ fn cmd_print_info_epub(file: &str) -> Result<()> {
 
 #[cfg(feature = "pdf")]
 fn cmd_print_info_pdf(file: &str) -> Result<()> {
-    let doc =
-        mupdf::Document::open(file).map_err(|e| anyhow::anyhow!("Failed to open PDF: {e}"))?;
+    let doc = bookokrat::pdf::open_document(Path::new(file))
+        .map_err(|e| anyhow::anyhow!("Failed to open PDF: {e}"))?;
     let fields = [
         ("title", mupdf::MetadataName::Title),
         ("author", mupdf::MetadataName::Author),
@@ -212,8 +212,8 @@ fn cmd_print_content_epub(file: &str, chapter: Option<usize>) -> Result<()> {
 
 #[cfg(feature = "pdf")]
 fn cmd_print_content_pdf(file: &str, pages: Option<usize>) -> Result<()> {
-    let doc =
-        mupdf::Document::open(file).map_err(|e| anyhow::anyhow!("Failed to open PDF: {e}"))?;
+    let doc = bookokrat::pdf::open_document(Path::new(file))
+        .map_err(|e| anyhow::anyhow!("Failed to open PDF: {e}"))?;
     let page_count =
         doc.page_count()
             .map_err(|e| anyhow::anyhow!("Failed to get page count: {e}"))? as usize;

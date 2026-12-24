@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use flume::{Receiver, Sender};
-use mupdf::Document;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::TocEntry;
@@ -207,7 +206,7 @@ impl RenderService {
             return Self::load_djvu_document_info(doc_path);
         }
 
-        let doc = Document::open(doc_path.to_string_lossy().as_ref()).ok()?;
+        let doc = super::worker::open_document(doc_path).ok()?;
         let page_count = doc.page_count().ok()? as usize;
 
         if page_count == 0 {

@@ -7957,6 +7957,64 @@ fn test_mark_jump_via_popup_svg() {
     );
 }
 
+/// Asks the app to open a PDF that is encrypted with a user password.
+#[cfg(feature = "pdf")]
+fn open_locked_pdf(app: &mut App) -> TempDir {
+    let dir = TempDir::new().expect("Failed to create temp dir");
+    let locked = dir.path().join("quarterly-report.pdf");
+    bookokrat::test_utils::write_encrypted_pdf(
+        std::path::Path::new("tests/testdata/vhs_links.pdf"),
+        &locked,
+        "open sesame",
+    );
+    let _ = app.open_book_for_reading_by_path(locked.to_str().unwrap(), None);
+    dir
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+#[parallel]
+fn test_pdf_password_prompt_svg() {
+    ensure_test_report_initialized();
+    let mut terminal = create_test_terminal(100, 30);
+    let (mut app, _comments_dir) = create_test_app_isolated();
+    let _pdf_dir = open_locked_pdf(&mut app);
+
+    app.press_char_times('x', 6);
+
+    terminal
+        .draw(|f| {
+            let fps = create_test_fps_counter();
+            app.draw(f, &fps)
+        })
+        .unwrap();
+    assert_annotation_svg(terminal_to_svg(&terminal), "pdf_password_prompt");
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+#[parallel]
+fn test_pdf_password_prompt_wrong_password_svg() {
+    ensure_test_report_initialized();
+    let mut terminal = create_test_terminal(100, 30);
+    let (mut app, _comments_dir) = create_test_app_isolated();
+    let _pdf_dir = open_locked_pdf(&mut app);
+
+    app.press_char_times('x', 6);
+    app.press_key(crossterm::event::KeyCode::Enter);
+
+    terminal
+        .draw(|f| {
+            let fps = create_test_fps_counter();
+            app.draw(f, &fps)
+        })
+        .unwrap();
+    assert_annotation_svg(
+        terminal_to_svg(&terminal),
+        "pdf_password_prompt_wrong_password",
+    );
+}
+
 /// Enhance (`e`) above the worker's KITTY_MAX_DIMENSION clamp: the frame comes
 /// back rendered at a lower achieved scale than requested, and the user must
 /// see HUD feedback that the enhancement was capped, with the actual
