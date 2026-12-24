@@ -1,7 +1,8 @@
 //! PDF/DjVu render worker - runs in separate thread(s)
 
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use flume::{Receiver, Sender};
 use mupdf::text_page::TextBlockType;
@@ -25,6 +26,71 @@ pub(crate) fn is_djvu_path(path: &Path) -> bool {
         let lower = e.to_lowercase();
         lower == "djvu" || lower == "djv"
     })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DocumentOpenError {
+    #[error("the document is password-protected")]
+    PasswordRequired,
+
+    #[error("incorrect password")]
+    WrongPassword,
+
+    #[error(transparent)]
+    Pdf(#[from] mupdf::error::Error),
+}
+
+impl From<DocumentOpenError> for WorkerFault {
+    fn from(error: DocumentOpenError) -> Self {
+        match error {
+            DocumentOpenError::Pdf(e) => Self::Pdf(e),
+            other => Self::generic(other.to_string()),
+        }
+    }
+}
+
+/// Passwords of the encrypted PDFs unlocked in this session. Kept in memory
+/// only, so that every thread reopening a document can authenticate.
+static SESSION_PASSWORDS: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn password_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn session_password(path: &Path) -> Option<String> {
+    SESSION_PASSWORDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&password_key(path))
+        .cloned()
+}
+
+/// Opens a PDF. An encrypted one is unlocked with the password given to
+/// [`unlock_document`] earlier in this session.
+pub fn open_document(path: &Path) -> Result<Document, DocumentOpenError> {
+    let mut doc = Document::open(path.to_string_lossy().as_ref())?;
+    if doc.needs_password()? {
+        let password = session_password(path).ok_or(DocumentOpenError::PasswordRequired)?;
+        if !doc.authenticate(&password)? {
+            return Err(DocumentOpenError::WrongPassword);
+        }
+    }
+    Ok(doc)
+}
+
+/// Checks `password` against an encrypted PDF and, when it fits, keeps it for
+/// the rest of the session.
+pub fn unlock_document(path: &Path, password: &str) -> Result<(), DocumentOpenError> {
+    let mut doc = Document::open(path.to_string_lossy().as_ref())?;
+    if doc.needs_password()? && !doc.authenticate(password)? {
+        return Err(DocumentOpenError::WrongPassword);
+    }
+    SESSION_PASSWORDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(password_key(path), password.to_string());
+    Ok(())
 }
 
 const TITLE_RGB: (u8, u8, u8) = (0x66, 0x99, 0xCC);
@@ -316,12 +382,12 @@ pub fn render_worker(
             }
         }
     } else {
-        match Document::open(doc_path.to_string_lossy().as_ref()) {
+        match open_document(doc_path) {
             Ok(d) => DocumentBackend::Pdf(d),
             Err(e) => {
                 let _ = responses.send(RenderResponse::Error {
                     id: RequestId::new(0),
-                    error: WorkerFault::Pdf(e),
+                    error: e.into(),
                 });
                 return;
             }
@@ -334,7 +400,7 @@ pub fn render_worker(
         // Check if document needs reloading before processing any request
         let current_gen = reload_generation.load(std::sync::atomic::Ordering::Acquire);
         if current_gen != local_generation {
-            match Document::open(doc_path.to_string_lossy().as_ref()) {
+            match open_document(doc_path) {
                 Ok(d) => {
                     backend = DocumentBackend::Pdf(d);
                     local_generation = current_gen;
@@ -1766,6 +1832,69 @@ impl DjvuRasterSpec {
 #[cfg(test)]
 mod tests {
     use super::unpremultiply_rgba;
+    use super::{DocumentOpenError, open_document, unlock_document};
+    use crate::test_utils::write_encrypted_pdf;
+    use std::path::PathBuf;
+
+    fn plain_pdf() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/vhs_links.pdf")
+    }
+
+    #[test]
+    fn unencrypted_pdf_opens_without_a_password() {
+        assert!(open_document(&plain_pdf()).is_ok());
+    }
+
+    #[test]
+    fn encrypted_pdf_opens_only_after_it_is_unlocked() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let locked = tmp.path().join("locked.pdf");
+        write_encrypted_pdf(&plain_pdf(), &locked, "sésame 42");
+        let pages = open_document(&plain_pdf()).unwrap().page_count().unwrap();
+
+        assert!(matches!(
+            open_document(&locked),
+            Err(DocumentOpenError::PasswordRequired)
+        ));
+
+        assert!(matches!(
+            unlock_document(&locked, "guess"),
+            Err(DocumentOpenError::WrongPassword)
+        ));
+        assert!(
+            matches!(
+                open_document(&locked),
+                Err(DocumentOpenError::PasswordRequired)
+            ),
+            "a password that does not fit must not be kept"
+        );
+
+        unlock_document(&locked, "sésame 42").unwrap();
+        let doc = open_document(&locked).unwrap();
+        assert_eq!(doc.page_count().unwrap(), pages);
+        let text = doc
+            .load_page(0)
+            .unwrap()
+            .to_text_page(mupdf::TextPageFlags::empty())
+            .unwrap()
+            .to_text()
+            .unwrap();
+        assert!(!text.trim().is_empty(), "unlocked pages must be readable");
+    }
+
+    #[test]
+    fn kept_password_that_no_longer_fits_is_reported() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let locked = tmp.path().join("locked.pdf");
+        write_encrypted_pdf(&plain_pdf(), &locked, "first");
+        unlock_document(&locked, "first").unwrap();
+
+        write_encrypted_pdf(&plain_pdf(), &locked, "second");
+        assert!(matches!(
+            open_document(&locked),
+            Err(DocumentOpenError::WrongPassword)
+        ));
+    }
 
     #[test]
     fn unpremultiply_restores_straight_alpha() {

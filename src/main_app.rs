@@ -110,6 +110,8 @@ use crate::pdf::{
     DEFAULT_WORKERS, PageSelectionBounds, RenderService, TocTarget,
 };
 #[cfg(feature = "pdf")]
+use crate::widget::pdf_password_popup::{PdfPasswordAction, PdfPasswordPopup};
+#[cfg(feature = "pdf")]
 use crate::widget::pdf_reader::{InputAction, InputOutcome, PdfDisplayPlan, PdfReaderState};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,6 +124,29 @@ pub enum ChapterDirection {
 pub enum OpenPosition {
     Chapter(usize),
     Page(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenOutcome {
+    Opened,
+    /// An encrypted PDF waits for its password. Whatever was open stays open
+    /// until the password prompt is answered.
+    #[cfg(feature = "pdf")]
+    PasswordRequired,
+}
+
+/// An encrypted PDF the user was asked to unlock, with everything needed to
+/// finish opening it once the password fits. It is shown, and takes all input,
+/// for as long as it exists: it is deliberately not a `focused_panel` state,
+/// which other code is free to change underneath it.
+#[cfg(feature = "pdf")]
+struct PdfPasswordPrompt {
+    popup: PdfPasswordPopup,
+    path: String,
+    context_override: Option<LibraryContext>,
+    position: Option<OpenPosition>,
+    mark_jump: Option<(usize, u32, Option<usize>)>,
+    watch: bool,
 }
 
 use std::collections::HashMap;
@@ -356,6 +381,8 @@ pub struct App {
     #[cfg(feature = "pdf")]
     pdf_document_path: Option<PathBuf>,
     #[cfg(feature = "pdf")]
+    pdf_password_prompt: Option<PdfPasswordPrompt>,
+    #[cfg(feature = "pdf")]
     pdf_supports_graphics: bool,
     #[cfg(feature = "pdf")]
     pdf_supports_scroll_mode: bool,
@@ -497,9 +524,23 @@ impl App {
 
     /// Helper method to check if focus is on a main panel (not a popup)
     fn is_main_panel(&self, panel: MainPanel) -> bool {
+        if self.awaiting_pdf_password() {
+            return false;
+        }
         match self.focused_panel {
             FocusedPanel::Main(p) => p == panel,
             FocusedPanel::Popup(_) => false,
+        }
+    }
+
+    fn awaiting_pdf_password(&self) -> bool {
+        #[cfg(feature = "pdf")]
+        {
+            self.pdf_password_prompt.is_some()
+        }
+        #[cfg(not(feature = "pdf"))]
+        {
+            false
         }
     }
 
@@ -589,7 +630,7 @@ impl App {
 
     /// Helper method to check if any popup is active
     fn has_active_popup(&self) -> bool {
-        matches!(self.focused_panel, FocusedPanel::Popup(_))
+        matches!(self.focused_panel, FocusedPanel::Popup(_)) || self.awaiting_pdf_password()
     }
 
     /// Show an informational notification to the user
@@ -860,6 +901,8 @@ impl App {
             #[cfg(feature = "pdf")]
             pdf_document_path: None,
             #[cfg(feature = "pdf")]
+            pdf_password_prompt: None,
+            #[cfg(feature = "pdf")]
             pdf_supports_graphics: startup_caps.supports_graphics,
             #[cfg(feature = "pdf")]
             pdf_supports_scroll_mode: startup_caps.pdf.supports_scroll_mode,
@@ -957,6 +1000,7 @@ impl App {
         if !is_first_time_user
             && !app.settings.load().pdf_settings_configured
             && app.pdf_supports_graphics
+            && app.pdf_password_prompt.is_none()
         {
             app.previous_main_panel = MainPanel::NavigationList;
             app.settings_popup = Some(app.make_settings_popup(SettingsTab::General));
@@ -1125,7 +1169,7 @@ impl App {
     }
 
     /// Open a book for reading by index - delegates to path-based opening
-    pub fn open_book_for_reading(&mut self, book_index: usize) -> Result<()> {
+    pub fn open_book_for_reading(&mut self, book_index: usize) -> Result<OpenOutcome> {
         if let Some(book_info) = self.book_manager.get_book_info(book_index) {
             let path = book_info.path.clone();
             self.open_book_for_reading_by_path(&path, None)
@@ -1138,7 +1182,7 @@ impl App {
         &mut self,
         path: &str,
         position: Option<OpenPosition>,
-    ) -> Result<()> {
+    ) -> Result<OpenOutcome> {
         self.open_book_for_reading_with_context(path, None, position)
     }
 
@@ -1146,7 +1190,7 @@ impl App {
         &mut self,
         path: &str,
         source_bookmarks: &str,
-    ) -> Result<()> {
+    ) -> Result<OpenOutcome> {
         self.open_book_for_reading_in_library(path, source_bookmarks, None)
     }
 
@@ -1156,7 +1200,7 @@ impl App {
         path: &str,
         source_bookmarks: &str,
         position: Option<OpenPosition>,
-    ) -> Result<()> {
+    ) -> Result<OpenOutcome> {
         let context_override = self.context_override_for_source_bookmarks(source_bookmarks)?;
         self.open_book_for_reading_with_context(path, context_override, position)
     }
@@ -1166,12 +1210,19 @@ impl App {
         path: &str,
         context_override: Option<LibraryContext>,
         position: Option<OpenPosition>,
-    ) -> Result<()> {
+    ) -> Result<OpenOutcome> {
         self.save_bookmark_with_throttle(true);
         let previous_override = self.current_context_override.take();
         self.current_context_override = context_override;
         match self.open_book_for_reading_by_path_inner(path, position) {
-            Ok(()) => Ok(()),
+            Ok(OpenOutcome::Opened) => Ok(OpenOutcome::Opened),
+            #[cfg(feature = "pdf")]
+            Ok(OpenOutcome::PasswordRequired) => {
+                let context_override =
+                    std::mem::replace(&mut self.current_context_override, previous_override);
+                self.open_pdf_password_prompt(path, context_override, position);
+                Ok(OpenOutcome::PasswordRequired)
+            }
             Err(e) => {
                 self.current_context_override = previous_override;
                 Err(e)
@@ -1183,7 +1234,7 @@ impl App {
         &mut self,
         path: &str,
         position: Option<OpenPosition>,
-    ) -> Result<()> {
+    ) -> Result<OpenOutcome> {
         let format = BookManager::detect_format(path)
             .ok_or_else(|| anyhow::anyhow!("Unsupported file format: {}", path))?;
         if Self::blocked_by_no_images(path) {
@@ -1207,6 +1258,9 @@ impl App {
         match format {
             #[cfg(feature = "pdf")]
             BookFormat::Pdf => {
+                if Self::pdf_awaits_password(&path_owned) {
+                    return Ok(OpenOutcome::PasswordRequired);
+                }
                 self.load_pdf(&path_owned, skip_bookmarks)?;
             }
             #[cfg(feature = "pdf")]
@@ -1240,7 +1294,7 @@ impl App {
             None => {}
         }
 
-        Ok(())
+        Ok(OpenOutcome::Opened)
     }
 
     /// Navigate to a specific chapter - ensures all state is properly updated
@@ -1545,6 +1599,106 @@ impl App {
         }
 
         Ok(())
+    }
+
+    /// Whether the PDF is encrypted and no password entered in this session fits it.
+    #[cfg(feature = "pdf")]
+    fn pdf_awaits_password(path: &str) -> bool {
+        use crate::pdf::DocumentOpenError;
+        matches!(
+            crate::pdf::open_document(Path::new(path)),
+            Err(DocumentOpenError::PasswordRequired | DocumentOpenError::WrongPassword)
+        )
+    }
+
+    #[cfg(feature = "pdf")]
+    fn open_pdf_password_prompt(
+        &mut self,
+        path: &str,
+        context_override: Option<LibraryContext>,
+        position: Option<OpenPosition>,
+    ) {
+        let file_name = Path::new(path).file_name().map_or_else(
+            || path.to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        self.pdf_password_prompt = Some(PdfPasswordPrompt {
+            popup: PdfPasswordPopup::new(file_name),
+            path: path.to_string(),
+            context_override,
+            position,
+            mark_jump: None,
+            watch: false,
+        });
+    }
+
+    #[cfg(feature = "pdf")]
+    fn cancel_pdf_password_prompt(&mut self) {
+        self.pdf_password_prompt = None;
+    }
+
+    #[cfg(feature = "pdf")]
+    fn handle_pdf_password_key(&mut self, key: crossterm::event::KeyEvent) {
+        let action = self
+            .pdf_password_prompt
+            .as_mut()
+            .and_then(|prompt| prompt.popup.handle_key(key));
+        match action {
+            Some(PdfPasswordAction::Submit) => self.submit_pdf_password(),
+            Some(PdfPasswordAction::Cancel) => self.cancel_pdf_password_prompt(),
+            None => {}
+        }
+    }
+
+    #[cfg(feature = "pdf")]
+    fn submit_pdf_password(&mut self) {
+        use crate::pdf::DocumentOpenError;
+
+        let Some(prompt) = self.pdf_password_prompt.as_mut() else {
+            return;
+        };
+        match crate::pdf::unlock_document(Path::new(&prompt.path), prompt.popup.password()) {
+            Ok(()) => {}
+            Err(DocumentOpenError::WrongPassword) => {
+                prompt.popup.reject();
+                return;
+            }
+            Err(e) => {
+                error!("Failed to unlock {}: {e}", prompt.path);
+                self.cancel_pdf_password_prompt();
+                self.show_error(format!("Failed to open book: {e}"));
+                return;
+            }
+        }
+
+        let Some(prompt) = self.pdf_password_prompt.take() else {
+            return;
+        };
+        let covered = self.focused_panel;
+        match self.open_book_for_reading_with_context(
+            &prompt.path,
+            prompt.context_override,
+            prompt.position,
+        ) {
+            Ok(OpenOutcome::Opened) => {
+                // A popup that opened under the prompt stays up over the book.
+                if let FocusedPanel::Popup(_) = covered {
+                    self.previous_main_panel = MainPanel::Content;
+                    self.focused_panel = covered;
+                }
+                if let Some((page, scroll_offset, line_idx)) = prompt.mark_jump {
+                    self.apply_pdf_mark_jump(page, scroll_offset, line_idx);
+                }
+                if prompt.watch {
+                    self.set_pdf_watching(true);
+                }
+            }
+            Ok(OpenOutcome::PasswordRequired) => {}
+            Err(e) => {
+                error!("Failed to open book at path {}: {e}", prompt.path);
+                self.show_error(format!("Failed to open book: {e}"));
+            }
+        }
     }
 
     /// Load a PDF document
@@ -2262,7 +2416,7 @@ impl App {
                 };
 
                 match self.open_book_for_reading_with_context(&path, context_override, None) {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.set_main_panel_focus(MainPanel::Content);
                         self.reading_history = None;
                     }
@@ -2895,6 +3049,18 @@ impl App {
 
     /// Handle non-scroll mouse events (clicks, drags, etc.)
     fn handle_non_scroll_mouse_event(&mut self, mouse_event: MouseEvent) {
+        #[cfg(feature = "pdf")]
+        if let Some(prompt) = self.pdf_password_prompt.as_ref() {
+            if mouse_event.kind == MouseEventKind::Down(MouseButton::Left)
+                && prompt
+                    .popup
+                    .is_outside_popup_area(mouse_event.column, mouse_event.row)
+            {
+                self.cancel_pdf_password_prompt();
+            }
+            return;
+        }
+
         match mouse_event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.clear_highlight_palette();
@@ -3545,6 +3711,10 @@ impl App {
             return;
         }
 
+        if self.awaiting_pdf_password() {
+            return;
+        }
+
         let scroll_amount = if self.settings.load().invert_scroll_direction {
             -scroll_amount
         } else {
@@ -4004,12 +4174,21 @@ impl App {
                     .as_ref()
                     .map(|r| r.name == path)
                     .unwrap_or(false);
-                if !same_pdf
-                    && let Err(e) =
-                        self.open_book_for_reading_by_path(&path, Some(OpenPosition::Page(page)))
-                {
-                    self.show_error(format!("Failed to open '{path}': {e}"));
-                    return;
+                if !same_pdf {
+                    match self.open_book_for_reading_by_path(&path, Some(OpenPosition::Page(page)))
+                    {
+                        Ok(OpenOutcome::Opened) => {}
+                        Ok(OpenOutcome::PasswordRequired) => {
+                            if let Some(prompt) = self.pdf_password_prompt.as_mut() {
+                                prompt.mark_jump = Some((page, scroll_offset, line_idx));
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            self.show_error(format!("Failed to open '{path}': {e}"));
+                            return;
+                        }
+                    }
                 }
                 self.apply_pdf_mark_jump(page, scroll_offset, line_idx);
             }
@@ -4649,6 +4828,18 @@ impl App {
                 lookup_popup.render(f, f.area());
             }
         }
+
+        #[cfg(feature = "pdf")]
+        if let Some(ref mut prompt) = self.pdf_password_prompt {
+            let dim_block = Block::default().style(
+                Style::default()
+                    .bg(Color::Rgb(10, 10, 10))
+                    .add_modifier(Modifier::DIM),
+            );
+            f.render_widget(dim_block, f.area());
+
+            prompt.popup.render(f, f.area());
+        }
         // Last, so it sees everything drawn over the page this frame.
         #[cfg(feature = "pdf")]
         if let Some(pdf_reader) = self.pdf_reader.as_mut() {
@@ -4882,6 +5073,8 @@ impl App {
                 "[{}] {} | {}: Dismiss",
                 level_str, notification.message, esc
             )
+        } else if self.awaiting_pdf_password() {
+            "Enter: Unlock | Esc: Cancel".to_string()
         } else if self.is_in_search_mode() {
             let search_state = if self.navigation_panel.is_searching() {
                 self.navigation_panel.get_search_state()
@@ -6427,6 +6620,12 @@ impl App {
     }
 
     pub fn handle_key_event(&mut self, key: crossterm::event::KeyEvent) -> Option<AppAction> {
+        #[cfg(feature = "pdf")]
+        if self.pdf_password_prompt.is_some() {
+            self.handle_pdf_password_key(key);
+            return None;
+        }
+
         let dismiss_peek =
             self.text_reader.is_annotation_peek_open() && self.key_sequence.is_empty() && {
                 use crate::keybindings::{
@@ -7379,10 +7578,10 @@ impl App {
         &self,
         doc_path: &std::path::Path,
     ) -> Vec<(usize, Vec<SearchLine>)> {
+        use mupdf::TextPageFlags;
         use mupdf::text_page::TextBlockType;
-        use mupdf::{Document, TextPageFlags};
 
-        let doc = match Document::open(doc_path.to_string_lossy().as_ref()) {
+        let doc = match crate::pdf::open_document(doc_path) {
             Ok(d) => d,
             Err(e) => {
                 error!("Failed to open PDF document for search: {e}");
@@ -7738,6 +7937,10 @@ impl App {
 
     #[cfg(feature = "pdf")]
     pub fn set_pdf_watching(&mut self, watching: bool) {
+        if let Some(prompt) = self.pdf_password_prompt.as_mut() {
+            prompt.watch = watching;
+            return;
+        }
         let Some(service) = self.pdf_service.as_mut() else {
             return;
         };
@@ -9198,6 +9401,139 @@ mod tests {
         for _ in 0..2 {
             terminal.draw(|f| app.draw(f, &FPSCounter::new())).unwrap();
         }
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn encrypted_pdf_asks_for_its_password_and_keeps_the_open_book() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let epub = dir.path().join("novel.epub");
+        create_fake_epub_file(
+            &epub,
+            &FakeBookConfig {
+                title: "Novel".to_string(),
+                chapter_count: 2,
+                words_per_chapter: 50,
+            },
+        )
+        .unwrap();
+        let locked = dir.path().join("locked.pdf");
+        crate::test_utils::write_encrypted_pdf(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/vhs_links.pdf"),
+            &locked,
+            "open sesame",
+        );
+        let bookmarks_file = dir.path().join("bookmarks.json");
+
+        let mut app = App::new_with_config(
+            Some(dir.path().to_str().unwrap()),
+            Some(bookmarks_file.to_str().unwrap()),
+            false,
+            Some(&dir.path().join("comments")),
+            Some(dir.path().join("img_cache")),
+        );
+        let press = |app: &mut App, code: KeyCode| {
+            app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        let prompt_shown = |app: &App| app.pdf_password_prompt.is_some();
+
+        assert_eq!(
+            app.open_book_for_reading_by_path(epub.to_str().unwrap(), None)
+                .unwrap(),
+            OpenOutcome::Opened
+        );
+
+        assert_eq!(
+            app.open_book_for_reading_by_path(locked.to_str().unwrap(), None)
+                .unwrap(),
+            OpenOutcome::PasswordRequired
+        );
+        assert!(prompt_shown(&app));
+        assert!(app.current_book.is_some(), "the open book must stay open");
+        assert!(!app.is_pdf_mode());
+
+        // Keys that are shortcuts elsewhere are typed into the field.
+        for c in "q?wrong".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(prompt_shown(&app), "a wrong password keeps the prompt open");
+        let prompt = app.pdf_password_prompt.as_ref().unwrap();
+        assert_eq!(prompt.popup.password(), "");
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pdf_password_prompt.is_none());
+        assert_eq!(app.focused_panel, FocusedPanel::Main(MainPanel::Content));
+        assert!(app.current_book.is_some());
+        assert_eq!(
+            app.navigation_panel.current_book_path.as_deref(),
+            epub.to_str()
+        );
+
+        let click = |app: &mut App, column: u16, row: u16| {
+            app.handle_non_scroll_mouse_event(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        app.open_book_for_reading_by_path(locked.to_str().unwrap(), None)
+            .unwrap();
+        draw_app(&mut app);
+        click(&mut app, 40, 12);
+        assert!(prompt_shown(&app), "a click on the prompt keeps it open");
+        click(&mut app, 2, 2);
+        assert!(app.pdf_password_prompt.is_none());
+        assert!(app.current_book.is_some());
+        assert_eq!(
+            app.navigation_panel.current_book_path.as_deref(),
+            epub.to_str(),
+            "a click outside the prompt must not reach the book list under it"
+        );
+
+        // Nothing may take over from the prompt and leave it behind unanswered.
+        let help_bar = app.help_bar_area;
+        let help_button = (help_bar.x + help_bar.width - 4, help_bar.y + 1);
+        click(&mut app, help_button.0, help_button.1);
+        assert!(app.help_popup.is_some(), "the click must hit a live button");
+        press(&mut app, KeyCode::Esc);
+
+        app.open_book_for_reading_by_path(locked.to_str().unwrap(), None)
+            .unwrap();
+        click(&mut app, help_button.0, help_button.1);
+        assert!(
+            app.help_popup.is_none(),
+            "a help bar button must not fire under the prompt"
+        );
+        assert!(
+            app.pdf_password_prompt.is_none(),
+            "the help bar is outside the prompt, so the click cancels it"
+        );
+
+        app.open_book_for_reading_by_path(locked.to_str().unwrap(), None)
+            .unwrap();
+        app.open_keybinding_errors_popup(vec![crate::keybindings::config::LoadError {
+            line: Some(1),
+            message: "unknown action".to_string(),
+        }]);
+        assert!(
+            prompt_shown(&app),
+            "a popup opened under it must not hide it"
+        );
+        press(&mut app, KeyCode::Char('x'));
+        let prompt = app.pdf_password_prompt.as_ref().unwrap();
+        assert_eq!(prompt.popup.password(), "x");
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pdf_password_prompt.is_none());
+        assert_eq!(
+            app.focused_panel,
+            FocusedPanel::Popup(PopupWindow::KeybindingErrors),
+            "the popup under the prompt is next in line"
+        );
     }
 
     fn layout_notice_shown(app: &App) -> bool {

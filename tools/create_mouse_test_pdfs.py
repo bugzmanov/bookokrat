@@ -15,6 +15,9 @@ Produces:
       stencil image masks (ink only, paper unpainted) next to an opaque image.
       Used for the image-inversion toggle with a transparent background.
 
+  tests/testdata/encrypted/vhs_password.pdf - encrypted with the user password
+      "bookokrat" (128-bit RC4). Used for the password prompt.
+
 No copyrighted content. Re-run to regenerate.
 """
 
@@ -481,6 +484,50 @@ def reload_pdf(path, version, pages):
     print("wrote", path)
 
 
+def password_pdf(path, password="bookokrat", pages=4):
+    """Password-protected fixture: the file cannot be read until it is unlocked
+    with PASSWORD. Each page carries a giant "PAGE n / total", an outline
+    bookmark and a line with the word "vault", so a screenshot of the page, the
+    sidebar and a search for "vault" each prove that the content came out of the
+    decrypted document.
+
+    It lives in its own folder: a new file in tests/testdata would show up in
+    the book list that many other snapshots capture.
+    """
+    from reportlab.lib import pdfencrypt
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    encrypt = pdfencrypt.StandardEncryption(password, ownerPassword="owner", strength=128)
+    c = canvas.Canvas(path, pagesize=letter, encrypt=encrypt)
+    c.setTitle("Password Test")
+    sections = ["Opening", "Ledger", "Inventory", "Closing"]
+    for p in range(1, pages + 1):
+        section = sections[(p - 1) % len(sections)]
+        key = f"section{p}"
+        c.bookmarkPage(key)
+        c.addOutlineEntry(f"Section {p}: {section}", key, level=0)
+        c.setFont("Helvetica-Bold", 44)
+        c.drawCentredString(PAGE_W / 2, PAGE_H - 2.0 * inch, "PASSWORD TEST")
+        c.setFont("Helvetica-Bold", 72)
+        c.drawCentredString(PAGE_W / 2, PAGE_H - 4.2 * inch, "UNLOCKED")
+        c.setFont("Helvetica-Bold", 30)
+        c.drawCentredString(PAGE_W / 2, PAGE_H - 5.8 * inch, f"PAGE {p} / {pages}")
+        c.setFont("Helvetica", 16)
+        c.drawCentredString(
+            PAGE_W / 2, PAGE_H - 6.8 * inch, f"Section {p}: {section}, vault record {p}"
+        )
+        c.setFont("Helvetica", 12)
+        y = PAGE_H - 7.6 * inch
+        for i in range(1, 7):
+            c.drawString(1.2 * inch, y, f"P{p} L{i:02d}  {_body_line(p, i)}")
+            y -= 0.3 * inch
+        c.setFont("Helvetica", 9)
+        c.drawCentredString(PAGE_W / 2, 0.3 * inch, f"- {p} -")
+        c.showPage()
+    c.save()
+    print("wrote", path)
+
+
 if __name__ == "__main__":
     two_column_pdf(os.path.join(OUT_DIR, "vhs_twocol.pdf"))
     links_pdf(os.path.join(OUT_DIR, "vhs_links.pdf"))
@@ -489,6 +536,7 @@ if __name__ == "__main__":
     transparent_pdf(os.path.join(OUT_DIR, "vhs_transparent.pdf"))
     stencil_mask_pdf(os.path.join(OUT_DIR, "vhs_stencil.pdf"))
     offset_pdf(os.path.join(OUT_DIR, "vhs_offset.pdf"))
+    password_pdf(os.path.join(OUT_DIR, "encrypted", "vhs_password.pdf"))
     reload_pdf(os.path.join(OUT_DIR, "vhs_reload_a.pdf"), "A", 3)
     reload_pdf(os.path.join(OUT_DIR, "vhs_reload_b.pdf"), "B", 2)
     reload_pdf(os.path.join(OUT_DIR, "vhs_reload_c.pdf"), "C", 3)

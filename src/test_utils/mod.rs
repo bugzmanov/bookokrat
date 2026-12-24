@@ -24,6 +24,22 @@ pub fn clear_current_test_terminal_size() {
     CURRENT_TEST_TERMINAL_SIZE.with(|size| size.set(None));
 }
 
+/// Writes a copy of the PDF at `source` that only `password` opens.
+#[cfg(feature = "pdf")]
+pub fn write_encrypted_pdf(source: &std::path::Path, target: &std::path::Path, password: &str) {
+    use mupdf::pdf::{Encryption, PdfDocument, PdfWriteOptions};
+
+    let doc = PdfDocument::open(&source.to_string_lossy().into_owned())
+        .expect("failed to open the source PDF");
+    let mut options = PdfWriteOptions::default();
+    options
+        .set_encryption(Encryption::Aes256)
+        .set_user_password(password)
+        .set_owner_password("owner");
+    doc.save_with_options(&target.to_string_lossy(), options)
+        .expect("failed to write the encrypted PDF");
+}
+
 pub mod test_helpers {
     use super::set_next_test_terminal_size;
     use super::simple_fake_books::create_test_books_in_dir;
