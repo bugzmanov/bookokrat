@@ -8326,15 +8326,23 @@ fn test_reading_history_navigation_svg() {
 
     // Craft a bookmarks file with fixed timestamps so the history rows are
     // deterministic (update_bookmark() would stamp the current time).
+    // The popup shows local time, so each timestamp is fixed as a local wall
+    // clock time: 8:00am for the newest book, 7:00am for the others.
     let bookmarks_dir = tempfile::tempdir().unwrap();
     let bookmark_path = bookmarks_dir.path().join("bookmarks.json");
     let mut books = serde_json::Map::new();
     for (i, path) in temp_manager.get_book_paths().iter().enumerate() {
+        let hour = if i == 0 { 8 } else { 7 };
+        let last_read = chrono::Local
+            .with_ymd_and_hms(2024, 3, 10 - i as u32, hour, 0, 0)
+            .earliest()
+            .expect("no timezone skips these morning hours")
+            .with_timezone(&Utc);
         books.insert(
             path.clone(),
             serde_json::json!({
                 "chapter_href": "chapter1.xhtml",
-                "last_read": format!("2024-03-{:02}T12:00:00Z", 10 - i),
+                "last_read": last_read.to_rfc3339(),
                 "chapter_index": 1,
                 "total_chapters": 5,
                 "book_progress": 0.15 * (i as f32 + 1.0),
