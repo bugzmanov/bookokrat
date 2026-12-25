@@ -234,28 +234,34 @@ impl EpubBook {
 
 /// URL-decode percent-encoded characters in a string (e.g., %27 -> ')
 fn percent_decode(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+    // Collect the decoded bytes: a non-ASCII character is percent-encoded as
+    // several UTF-8 bytes (e.g. %C3%A9 -> é), which only form a char together.
+    // If they are not valid UTF-8 (e.g. a Latin-1 %E9), fall back to mapping
+    // each decoded byte to its own char, as this function used to.
+    let mut bytes = Vec::with_capacity(input.len());
+    let mut latin1 = String::with_capacity(input.len());
+    let mut chars = input.chars();
 
     while let Some(c) = chars.next() {
         if c == '%' {
-            // Try to read two hex digits
-            let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() == 2
-                && let Ok(byte) = u8::from_str_radix(&hex, 16)
-            {
-                result.push(byte as char);
+            let mut ahead = chars.clone();
+            if let (Some(hi), Some(lo)) = (
+                ahead.next().and_then(|h| h.to_digit(16)),
+                ahead.next().and_then(|l| l.to_digit(16)),
+            ) {
+                let byte = (hi * 16 + lo) as u8;
+                bytes.push(byte);
+                latin1.push(char::from(byte));
+                chars = ahead;
                 continue;
             }
-            // If parsing failed, just keep the original %XX sequence
-            result.push('%');
-            result.push_str(&hex);
-        } else {
-            result.push(c);
         }
+        // Not a valid %XX sequence: keep the character as-is
+        bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        latin1.push(c);
     }
 
-    result
+    String::from_utf8(bytes).unwrap_or(latin1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9185,6 +9191,111 @@ mod tests {
     use super::*;
     use crate::reading_history::ReadingHistoryAction;
     use crate::simple_fake_books::{FakeBookConfig, create_fake_epub_file};
+
+    #[test]
+    fn percent_decode_decodes_multibyte_utf8() {
+        assert_eq!(percent_decode("it%27s.xhtml"), "it's.xhtml");
+        assert_eq!(percent_decode("caf%C3%A9.xhtml"), "café.xhtml");
+        assert_eq!(
+            percent_decode("%E7%AC%AC%E4%B8%80%E7%AB%A0.xhtml#n1"),
+            "第一章.xhtml#n1"
+        );
+        assert_eq!(percent_decode("100%.xhtml"), "100%.xhtml");
+        assert_eq!(percent_decode("a%zzb%2"), "a%zzb%2");
+        assert_eq!(percent_decode("%%41"), "%A");
+    }
+
+    #[test]
+    fn percent_decode_falls_back_to_latin1_for_invalid_utf8() {
+        // Not valid UTF-8: each decoded byte maps to its own char, as before
+        assert_eq!(percent_decode("caf%E9.xhtml"), "café.xhtml");
+        assert_eq!(percent_decode("第%E9.xhtml"), "第é.xhtml");
+    }
+
+    /// The ToC (or an in-book link) may percent-encode a non-ASCII file name
+    /// that the manifest stores as-is; both must resolve to the same chapter.
+    #[test]
+    fn percent_encoded_non_ascii_href_finds_spine_item() {
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let book_path = dir.path().join("cjk.epub");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&book_path).unwrap());
+        let stored = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let files: [(&str, &str); 5] = [
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+            ),
+            (
+                "OEBPS/content.opf",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>CJK</dc:title><dc:identifier id="id">cjk</dc:identifier><dc:language>zh</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="intro" href="intro.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="第一章.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="intro"/><itemref idref="ch1"/></spine>
+</package>"#,
+            ),
+            (
+                "OEBPS/intro.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>i</title></head><body><p>Intro</p></body></html>"#,
+            ),
+            (
+                "OEBPS/第一章.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>c</title></head><body><p>第一章</p></body></html>"#,
+            ),
+        ];
+        for (name, content) in files {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.start_file("OEBPS/toc.ncx", stored).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="cjk"/></head>
+  <docTitle><text>CJK</text></docTitle>
+  <navMap>
+    <navPoint id="n1" playOrder="1"><navLabel><text>Intro</text></navLabel><content src="intro.xhtml"/></navPoint>
+    <navPoint id="n2" playOrder="2"><navLabel><text>Chapter 1</text></navLabel><content src="%E7%AC%AC%E4%B8%80%E7%AB%A0.xhtml"/></navPoint>
+  </navMap>
+</ncx>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let mut app = App::new_with_config(
+            Some(dir.path().to_str().unwrap()),
+            Some(dir.path().join("bookmarks.json").to_str().unwrap()),
+            false,
+            None,
+            Some(dir.path().join("img_cache")),
+        );
+        app.open_book_for_reading_by_path(book_path.to_str().unwrap(), None)
+            .unwrap();
+
+        assert_eq!(app.find_spine_index_by_href("intro.xhtml"), Some(0));
+        assert_eq!(app.find_spine_index_by_href("第一章.xhtml"), Some(1));
+        assert_eq!(
+            app.find_spine_index_by_href("OEBPS/%E7%AC%AC%E4%B8%80%E7%AB%A0.xhtml"),
+            Some(1)
+        );
+        assert_eq!(
+            app.find_spine_index_by_href("%E7%AC%AC%E4%B8%80%E7%AB%A0.xhtml#n1"),
+            Some(1)
+        );
+    }
 
     /// Regression test for https://github.com/bugzmanov/bookokrat/issues/104
     ///
