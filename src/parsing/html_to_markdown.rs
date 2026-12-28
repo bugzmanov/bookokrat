@@ -728,6 +728,40 @@ impl HtmlToMarkdownConverter {
         }
     }
 
+    /// Return the language label declared on a single `<pre>` or `<code>` element.
+    ///
+    /// Check `data-code-language` and `data-language` before class names such as
+    /// `language-rust` or `lang-rs`. Skip blank labels so later hints still apply.
+    fn declared_code_language(
+        &self,
+        attrs: &std::cell::RefCell<Vec<html5ever::Attribute>>,
+    ) -> Option<String> {
+        const LANGUAGE_ATTRIBUTES: [&str; 2] = ["data-code-language", "data-language"];
+        const LANGUAGE_CLASS_PREFIXES: [&str; 2] = ["language-", "lang-"];
+
+        for name in LANGUAGE_ATTRIBUTES {
+            if let Some(label) = self.get_attr_value(attrs, name)
+                && !label.trim().is_empty()
+            {
+                return Some(label.trim().to_owned());
+            }
+        }
+
+        let classes = self.get_attr_value(attrs, "class")?;
+        classes.split_ascii_whitespace().find_map(|class| {
+            LANGUAGE_CLASS_PREFIXES
+                .iter()
+                .find_map(|prefix| class.strip_prefix(prefix))
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
+    /// Build a code block from a `<pre>` element, skipping whitespace-only content.
+    ///
+    /// A label on `<pre>` takes precedence over one on a direct `<code>` child.
+    /// Use `data-type` only as a fallback because it can describe the block's
+    /// role (for example, `programlisting`) instead of its language.
     fn build_code_block_node(
         &self,
         attrs: &std::cell::RefCell<Vec<html5ever::Attribute>>,
@@ -740,7 +774,20 @@ impl HtmlToMarkdownConverter {
         }
 
         let id = self.get_attr_value(attrs, "id");
-        let language = self.get_attr_value(attrs, "data-type");
+        let language = self
+            .declared_code_language(attrs)
+            .or_else(|| {
+                node.children
+                    .borrow()
+                    .iter()
+                    .find_map(|child| match &child.data {
+                        NodeData::Element { name, attrs, .. } if name.local.as_ref() == "code" => {
+                            self.declared_code_language(attrs)
+                        }
+                        _ => None,
+                    })
+            })
+            .or_else(|| self.get_attr_value(attrs, "data-type"));
 
         Some(Node::new_with_id(
             Block::CodeBlock { language, content },
@@ -3747,6 +3794,49 @@ Paragraph after heading.
 "#;
 
         assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn code_language_prefers_explicit_hints_over_generic_listing_types() {
+        let mut converter = HtmlToMarkdownConverter::new();
+        for (html, language) in [
+            (
+                r#"<pre data-code-language="rust" data-type="programlisting"><code class="kw">x</code></pre>"#,
+                "rust",
+            ),
+            (
+                r#"<pre data-code-language=" " data-language=" python ">x</pre>"#,
+                "python",
+            ),
+            (r#"<pre class="language- lang-rust">x</pre>"#, "rust"),
+            (
+                r#"<pre data-language="python"><code class="language-rust">x</code></pre>"#,
+                "python",
+            ),
+            (
+                r#"<pre data-language=""><code class="lang-js">x</code></pre>"#,
+                "js",
+            ),
+            (r#"<pre data-language="python">x</pre>"#, "python"),
+            (r#"<pre class="listing lang-c">x</pre>"#, "c"),
+            (
+                r#"<pre data-type="programlisting"><code class="hljs language-js">x</code></pre>"#,
+                "js",
+            ),
+            (
+                r#"<pre data-type="programlisting"><code class="kw">x</code></pre>"#,
+                "programlisting",
+            ),
+            (r#"<pre><span class="language-java">x</span></pre>"#, ""),
+            ("<pre>x</pre>", ""),
+        ] {
+            let doc = converter.convert(html);
+            assert_eq!(
+                MarkdownRenderer::new().render(&doc),
+                format!("```{language}\nx\n```\n\n"),
+                "{html}"
+            );
+        }
     }
 
     #[test]
