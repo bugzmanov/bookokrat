@@ -19,26 +19,34 @@ use std::io::{Read, Seek};
 
 /// URL-decode percent-encoded characters in a string (e.g., %27 -> ')
 fn percent_decode(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+    // Collect the decoded bytes: a non-ASCII character is percent-encoded as
+    // several UTF-8 bytes (e.g. %C3%A9 -> é), which only form a char together.
+    // If they are not valid UTF-8 (e.g. a Latin-1 %E9), fall back to mapping
+    // each decoded byte to its own char, as this function used to.
+    let mut bytes = Vec::with_capacity(input.len());
+    let mut latin1 = String::with_capacity(input.len());
+    let mut chars = input.chars();
 
     while let Some(c) = chars.next() {
         if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() == 2
-                && let Ok(byte) = u8::from_str_radix(&hex, 16)
-            {
-                result.push(byte as char);
+            let mut ahead = chars.clone();
+            if let (Some(hi), Some(lo)) = (
+                ahead.next().and_then(|h| h.to_digit(16)),
+                ahead.next().and_then(|l| l.to_digit(16)),
+            ) {
+                let byte = (hi * 16 + lo) as u8;
+                bytes.push(byte);
+                latin1.push(char::from(byte));
+                chars = ahead;
                 continue;
             }
-            result.push('%');
-            result.push_str(&hex);
-        } else {
-            result.push(c);
         }
+        // Not a valid %XX sequence: keep the character as-is
+        bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        latin1.push(c);
     }
 
-    result
+    String::from_utf8(bytes).unwrap_or(latin1)
 }
 
 pub struct BookStat {
@@ -730,5 +738,21 @@ impl VimNavMotions for BookStat {
         if !self.chapter_stats.is_empty() {
             self.list_state.select(Some(self.chapter_stats.len() - 1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode;
+
+    #[test]
+    fn percent_decode_decodes_multibyte_utf8() {
+        assert_eq!(percent_decode("it%27s.xhtml"), "it's.xhtml");
+        assert_eq!(
+            percent_decode("%E7%AC%AC%E4%B8%80%E7%AB%A0.xhtml"),
+            "第一章.xhtml"
+        );
+        assert_eq!(percent_decode("caf%E9.xhtml"), "café.xhtml");
+        assert_eq!(percent_decode("100%.xhtml"), "100%.xhtml");
     }
 }
