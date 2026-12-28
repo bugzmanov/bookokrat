@@ -1,8 +1,9 @@
 use crate::dialog_anchor_migration::CURRENT_ANCHOR_LAYOUT;
 use crate::marks::MarkLocation;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -94,6 +95,10 @@ pub struct Bookmarks {
 
     #[serde(skip)]
     file_path: Option<String>,
+
+    // Never overwrite other readers' books with this instance's old snapshot.
+    #[serde(skip)]
+    dirty_books: HashSet<String>,
 }
 
 impl Bookmarks {
@@ -158,6 +163,7 @@ impl Bookmarks {
         Self {
             books: HashMap::new(),
             file_path: None,
+            dirty_books: HashSet::new(),
         }
     }
 
@@ -165,6 +171,7 @@ impl Bookmarks {
         Self {
             books: HashMap::new(),
             file_path: Some(file_path.to_string()),
+            dirty_books: HashSet::new(),
         }
     }
 
@@ -199,19 +206,80 @@ impl Bookmarks {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        match &self.file_path {
-            Some(path) => {
-                if let Some(parent) = Path::new(path).parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent)?;
-                }
-                let content = serde_json::to_string_pretty(self)?;
-                fs::write(path, content)?;
-                Ok(())
+        self.persist_changes().map(|_| ())
+    }
+
+    fn save_book(&mut self, key: String) -> anyhow::Result<()> {
+        if self.file_path.is_some() {
+            self.dirty_books.insert(key);
+            if let Some(latest) = self.persist_changes()? {
+                *self = latest;
             }
-            None => Ok(()),
         }
+        Ok(())
+    }
+
+    fn persist_changes(&self) -> anyhow::Result<Option<Self>> {
+        let Some(file_path) = self.file_path.as_deref() else {
+            return Ok(None);
+        };
+        let path = Path::new(file_path);
+        if self.dirty_books.is_empty() && path.exists() {
+            return Ok(None);
+        }
+        // A book library may link its progress into a synchronized folder.
+        // Replace the target, never the link. Resolve a first-use (dangling)
+        // link too, so opening the same storage by either spelling shares a lock.
+        let mut target = path.to_owned();
+        while target.is_symlink() {
+            match fs::canonicalize(&target) {
+                Ok(p) => {
+                    target = p;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let link = fs::read_link(&target)?;
+                    target = target.parent().unwrap_or_else(|| Path::new(".")).join(link);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let path = target.as_path();
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        // Lock a stable sidecar: the JSON itself is atomically replaced below.
+        // Every writer must see the previous writer's result before merging.
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.lock()?;
+        let mut latest = Self::load_from_file(file_path)?;
+        for key in &self.dirty_books {
+            match self.books.get(key) {
+                Some(book) => {
+                    latest.books.insert(key.clone(), book.clone());
+                }
+                None => {
+                    latest.books.remove(key);
+                }
+            }
+        }
+        let mut output = tempfile::NamedTempFile::new_in(parent)?;
+        if let Ok(metadata) = fs::metadata(path) {
+            output.as_file().set_permissions(metadata.permissions())?;
+        }
+        output.write_all(&serde_json::to_vec_pretty(&latest)?)?;
+        output.persist(path)?;
+        Ok(Some(latest))
     }
 
     pub fn get_bookmark(&self, path: &str) -> Option<&Bookmark> {
@@ -320,7 +388,7 @@ impl Bookmarks {
         let marks = existing.and_then(|b| b.marks.clone());
 
         self.books.insert(
-            key,
+            key.clone(),
             Bookmark {
                 chapter_href,
                 node_index,
@@ -347,7 +415,7 @@ impl Bookmarks {
 
         if !self.books.is_empty()
             && self.file_path.is_some()
-            && let Err(e) = self.save()
+            && let Err(e) = self.save_book(key)
         {
             log::error!("Failed to save bookmark: {e}");
         }
@@ -379,7 +447,7 @@ impl Bookmarks {
             }
         } else {
             self.books.insert(
-                key,
+                key.clone(),
                 Bookmark {
                     chapter_href,
                     node_index: None,
@@ -405,7 +473,7 @@ impl Bookmarks {
             );
         }
 
-        if let Err(e) = self.save() {
+        if let Err(e) = self.save_book(key) {
             log::error!("Failed to save initial bookmark: {e}");
         }
     }
@@ -425,7 +493,7 @@ impl Bookmarks {
             bookmark.book_title = title;
             bookmark.book_author = author;
             bookmark.absolute_path = abs_path;
-            if let Err(e) = self.save() {
+            if let Err(e) = self.save_book(key) {
                 log::error!("Failed to save bookmark metadata: {e}");
             }
         }
@@ -442,7 +510,7 @@ impl Bookmarks {
                 return;
             }
             bookmark.toc_expansion_state = new_state;
-            if let Err(e) = self.save() {
+            if let Err(e) = self.save_book(key) {
                 log::error!("Failed to save TOC expansion state: {e}");
             }
         }
@@ -460,7 +528,7 @@ impl Bookmarks {
             .marks
             .get_or_insert_with(HashMap::new)
             .insert(ch, loc);
-        if let Err(e) = self.save() {
+        if let Err(e) = self.save_book(key) {
             log::error!("Failed to save local mark: {e}");
         }
         true
@@ -487,7 +555,7 @@ impl Bookmarks {
         if marks.is_empty() {
             bookmark.marks = None;
         }
-        if let Err(e) = self.save() {
+        if let Err(e) = self.save_book(key) {
             log::error!("Failed to save after removing local mark: {e}");
         }
         true
@@ -499,7 +567,7 @@ impl Bookmarks {
             None => return false,
         };
         if self.books.remove(&key).is_some() {
-            if let Err(e) = self.save() {
+            if let Err(e) = self.save_book(key) {
                 log::error!("Failed to save after removing bookmark: {e}");
             }
             true
