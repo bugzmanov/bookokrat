@@ -238,6 +238,24 @@ pub fn create_numbered_lines_epub<P: AsRef<Path>>(
     path: P,
     num_lines: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut body = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Chapter 1</title></head>\
+         <body><pre>",
+    );
+    for i in 0..num_lines {
+        body.push_str(&format!("L{i:04}\n"));
+    }
+    body.push_str("</pre></body></html>");
+
+    create_single_chapter_epub(path, &body)
+}
+
+/// Package a complete XHTML document as the only chapter of a test EPUB.
+pub fn create_single_chapter_epub(
+    path: impl AsRef<Path>,
+    chapter: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     use zip::write::FileOptions;
 
@@ -297,18 +315,8 @@ pub fn create_numbered_lines_epub<P: AsRef<Path>>(
 </ncx>"#,
     )?;
 
-    let mut body = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Chapter 1</title></head>\
-         <body><pre>",
-    );
-    for i in 0..num_lines {
-        body.push_str(&format!("L{i:04}\n"));
-    }
-    body.push_str("</pre></body></html>");
-
     zip.start_file("OEBPS/chapter1.xhtml", FileOptions::default())?;
-    zip.write_all(body.as_bytes())?;
+    zip.write_all(chapter.as_bytes())?;
 
     zip.finish()?;
     Ok(())

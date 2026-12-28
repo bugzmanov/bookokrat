@@ -1261,6 +1261,55 @@ fn test_list_comment_rendering_svg() {
 
 #[test]
 #[parallel]
+fn test_code_syntax_highlighting_svg() {
+    ensure_test_report_initialized();
+    let books = TempDir::new().unwrap();
+    let html = r#"<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Code highlighting</title></head><body>
+<p>Python</p>
+<pre><code class="language-python">def double(n):
+    return n * 2</code></pre>
+<p>Rust</p>
+<pre data-language="rust">/* This comment
+   spans two lines. */
+let name = "Rust";</pre>
+<p>No language</p>
+<pre><code>def double(n):
+    return n * 2</code></pre>
+<p>Unknown language</p>
+<pre><code class="language-madeup">def double(n):
+    return n * 2</code></pre>
+</body></html>"#;
+    std::fs::write(books.path().join("code.html"), html).unwrap();
+    bookokrat::simple_fake_books::create_single_chapter_epub(books.path().join("code.epub"), html)
+        .unwrap();
+
+    // The same markup should produce identical colors through both book loaders.
+    for filename in ["code.html", "code.epub"] {
+        let mut terminal = create_test_terminal(44, 24);
+        let comments = TempDir::new().unwrap();
+        let mut app = App::new_with_config_and_settings(
+            Some(books.path().to_str().unwrap()),
+            Some("/dev/null"),
+            false,
+            Some(comments.path()),
+            None,
+            RuntimeSettings::in_memory(Settings::default()),
+        );
+        open_test_book(&mut app, filename);
+        app.set_zen_mode(true);
+
+        draw_and_snapshot(
+            &mut terminal,
+            &mut app,
+            "code_syntax_highlighting",
+            "test_code_syntax_highlighting_svg",
+        );
+    }
+}
+
+#[test]
+#[parallel]
 fn test_quote_and_code_comment_rendering_svg() {
     ensure_test_report_initialized();
     let mut terminal = create_test_terminal(80, 35);
