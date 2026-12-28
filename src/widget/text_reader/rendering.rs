@@ -1,10 +1,12 @@
 use super::comments::HighlightRange;
 use super::types::*;
+use crate::color_mode::color_to_rgb;
 use crate::comments::{BlockAddress, Comment};
 use crate::markdown::{
     Block as MarkdownBlock, Document, HeadingLevel, Inline, Node, Style, Text as MarkdownText,
     TextOrInline,
 };
+use crate::syntax_highlighting::{HighlightedToken, highlight_block};
 use crate::theme::Base16Palette;
 use crate::types::LinkInfo;
 use ratatui::{
@@ -79,6 +81,64 @@ impl PrefixFrame {
         }
 
         LinePrefix { raw, spans, width }
+    }
+}
+
+fn code_block_style(
+    lines: &[&str],
+    language: Option<&str>,
+    palette: &Base16Palette,
+    is_focused: bool,
+) -> (Color, Vec<Vec<HighlightedToken>>) {
+    if !is_focused {
+        return (palette.base_03, Vec::new());
+    }
+    let background = color_to_rgb(palette.base_00).unwrap_or_default();
+    match highlight_block(lines, language, background) {
+        Some(tokens) => (palette.base_05, tokens),
+        None => (palette.base_0b, Vec::new()),
+    }
+}
+
+/// Apply foreground colors without disturbing annotations. `segment_start` is
+/// the byte offset before display indentation in the unwrapped source line.
+/// Invalid UTF-8 boundaries leave the whole segment in its base style.
+fn append_code_segment(
+    spans: &mut Vec<Span<'static>>,
+    segment: &str,
+    segment_start: usize,
+    tokens: &[HighlightedToken],
+    base_style: RatatuiStyle,
+) {
+    let initial_len = spans.len();
+    let first_token = tokens.partition_point(|token| token.range.end <= segment_start);
+    let mut written = 0;
+    for token in &tokens[first_token..] {
+        let start = token.range.start.saturating_sub(segment_start);
+        if start >= segment.len() {
+            break;
+        }
+        let end = token
+            .range
+            .end
+            .saturating_sub(segment_start)
+            .min(segment.len());
+        let (Some(gap), Some(text)) = (segment.get(written..start), segment.get(start..end)) else {
+            spans.truncate(initial_len);
+            spans.push(Span::styled(segment.to_owned(), base_style));
+            return;
+        };
+        if !gap.is_empty() {
+            spans.push(Span::styled(gap.to_owned(), base_style));
+        }
+        spans.push(Span::styled(
+            text.to_owned(),
+            base_style.fg(token.foreground),
+        ));
+        written = end;
+    }
+    if written < segment.len() || segment.is_empty() {
+        spans.push(Span::styled(segment[written..].to_owned(), base_style));
     }
 }
 
@@ -1987,6 +2047,8 @@ impl crate::markdown_text_reader::MarkdownTextReader {
         char_pos
     }
 
+    /// Keep the source line index on each wrapped segment so annotations
+    /// stay attached when the reader width changes.
     #[allow(clippy::too_many_arguments)]
     pub fn render_code_block(
         &mut self,
@@ -2002,7 +2064,6 @@ impl crate::markdown_text_reader::MarkdownTextReader {
         block_address: Option<&BlockAddress>,
     ) {
         let node_index = block_address.map(|b| b.node_index);
-        // TODO: Implement syntax highlighting if language is provided
         if add_spacing_before {
             lines.push(RenderedLine::empty());
             self.raw_text_lines.push(String::new());
@@ -2016,6 +2077,8 @@ impl crate::markdown_text_reader::MarkdownTextReader {
             content.lines().collect()
         };
         let total_code_lines = code_lines.len();
+        let (foreground, tokens_by_line) =
+            code_block_style(&code_lines, language, palette, is_focused);
 
         let mut coverage_counts = vec![0usize; total_code_lines];
         let mut highlight_counts = vec![0usize; total_code_lines];
@@ -2120,6 +2183,11 @@ impl crate::markdown_text_reader::MarkdownTextReader {
                 }
             }
 
+            let tokens = tokens_by_line
+                .get(line_idx)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut segment_start = 0;
             for (segment_idx, segment) in segments.iter().enumerate() {
                 let mut spans = Vec::new();
                 let mut display_text = String::new();
@@ -2129,12 +2197,9 @@ impl crate::markdown_text_reader::MarkdownTextReader {
                     display_text.push_str(&indent_str);
                 }
 
-                let mut style = RatatuiStyle::default().fg(if is_focused {
-                    palette.base_0b
-                } else {
-                    palette.base_03
-                });
-                style = style.bg(self.theme_background());
+                let mut style = RatatuiStyle::default()
+                    .fg(foreground)
+                    .bg(self.theme_background());
 
                 if coverage_counts.get(line_idx).copied().unwrap_or(0) > 0 {
                     style = style
@@ -2147,11 +2212,13 @@ impl crate::markdown_text_reader::MarkdownTextReader {
                     style = style.bg(crate::annotations::highlight_background_color(
                         color, palette,
                     ));
+                    // Syntax colors can disappear against the annotation background.
+                    spans.push(Span::styled(segment.clone(), style));
+                } else {
+                    append_code_segment(&mut spans, segment, segment_start, tokens, style);
                 }
-
-                let styled_span = Span::styled(segment.clone(), style);
+                segment_start += segment.len();
                 display_text.push_str(segment);
-                spans.push(styled_span);
 
                 let mut inline_fragments = Vec::new();
                 let is_last_segment = segment_idx + 1 == segments.len();
@@ -5144,6 +5211,152 @@ mod tests {
             &rendered_text,
             expected,
         );
+    }
+
+    #[test]
+    fn code_tokens_span_wrapped_utf8_segments_and_keep_annotations() {
+        use super::HighlightedToken;
+        use ratatui::style::{Color, Modifier, Style};
+
+        let base = Style::default()
+            .fg(Color::White)
+            .bg(Color::Blue)
+            .add_modifier(Modifier::UNDERLINED);
+        let tokens = [
+            HighlightedToken {
+                range: 0..2,
+                foreground: Color::Rgb(1, 2, 3),
+            },
+            HighlightedToken {
+                range: 5..13,
+                foreground: Color::Rgb(4, 5, 6),
+            },
+        ];
+        let mut spans = Vec::new();
+        for (offset, segment) in [(0, "λ "), (3, "= ré"), (8, "sumé"), (13, ";"), (14, "")] {
+            super::append_code_segment(&mut spans, segment, offset, &tokens, base);
+        }
+        let observed: Vec<_> = spans
+            .iter()
+            .map(|span| (span.content.as_ref(), span.style))
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                ("λ", base.fg(Color::Rgb(1, 2, 3))),
+                (" ", base),
+                ("= ", base),
+                ("ré", base.fg(Color::Rgb(4, 5, 6))),
+                ("sumé", base.fg(Color::Rgb(4, 5, 6))),
+                (";", base),
+                ("", base),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_token_boundaries_preserve_indentation_and_plain_text() {
+        use super::{Color, HighlightedToken, RatatuiStyle, Span};
+
+        let base = RatatuiStyle::default().bg(Color::Blue);
+        let segment = "x = λ";
+        // Both ranges split the final two-byte character.
+        for range in [4..5, 5..6] {
+            let tokens = [
+                HighlightedToken {
+                    range: 0..1,
+                    foreground: Color::Red,
+                },
+                HighlightedToken {
+                    range,
+                    foreground: Color::Green,
+                },
+            ];
+            let mut spans = vec![Span::raw("  ")];
+            super::append_code_segment(&mut spans, segment, 0, &tokens, base);
+            assert_eq!(spans, [Span::raw("  "), Span::styled(segment, base)]);
+        }
+    }
+
+    #[test]
+    fn code_highlights_use_reader_foreground_but_underlines_keep_syntax_colors() {
+        use crate::annotations::{HighlightColor, highlight_background_color};
+        use crate::comments::{Comment, CommentTarget};
+        use ratatui::style::Modifier;
+
+        let doc = HtmlToMarkdownConverter::new().convert(
+            r#"<pre data-language="rust">// first comment
+// second</pre>"#,
+        );
+        let mut reader = crate::markdown_text_reader::MarkdownTextReader::new_without_image_support(
+            crate::settings::RuntimeSettings::in_memory(crate::settings::Settings::default()),
+        );
+        let color = HighlightColor::Purple;
+        let now = chrono::Utc::now();
+        let highlight = Comment::new_highlight(
+            "chapter.xhtml".into(),
+            CommentTarget::code_block(0, (0, 0)),
+            color,
+            now,
+            None,
+        );
+        let comment = Comment::new(
+            "chapter.xhtml".into(),
+            CommentTarget::code_block(0, (1, 1)),
+            "Note".into(),
+            now,
+        );
+        reader
+            .current_chapter_comments
+            .insert(0, vec![highlight, comment]);
+
+        let palette = theme::current_theme();
+        let rendered = reader.render_document_to_lines(&doc, 10, palette, true);
+        let background = highlight_background_color(color, palette);
+        for line in &rendered.lines[..2] {
+            for span in &line.spans {
+                assert_eq!(span.style.bg, Some(background));
+                assert_eq!(span.style.fg, Some(palette.base_05));
+            }
+        }
+        let underlined = rendered.lines[2].spans[0].style;
+        assert!(underlined.add_modifier.contains(Modifier::UNDERLINED));
+        assert_ne!(underlined.fg, Some(palette.base_05));
+    }
+
+    #[test]
+    fn syntax_highlighting_preserves_code_text_and_line_metadata() {
+        let html = r#"<pre><code class="language-rust">let s = "résumé";
+
+println!("{s}");</code></pre>"#;
+        let doc = HtmlToMarkdownConverter::new().convert(html);
+        let mut reader = crate::markdown_text_reader::MarkdownTextReader::new_without_image_support(
+            crate::settings::RuntimeSettings::in_memory(crate::settings::Settings::default()),
+        );
+        let palette = theme::current_theme();
+        let focused = reader.render_document_to_lines(&doc, 7, palette, true);
+        let dim = reader.render_document_to_lines(&doc, 7, palette, false);
+        assert_eq!(focused.total_height, dim.total_height);
+        assert!(focused.lines[0].spans.len() > 1);
+        for (line, unfocused) in focused.lines.iter().zip(&dim.lines) {
+            assert_eq!(line.raw_text, unfocused.raw_text);
+            assert_eq!(line.code_line, unfocused.code_line);
+            assert_eq!(
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>(),
+                line.raw_text
+            );
+            assert!(
+                unfocused
+                    .spans
+                    .iter()
+                    .all(|s| s.style.fg == Some(palette.base_03))
+            );
+        }
+        assert_eq!(focused.lines[3].raw_text, "");
+        assert_eq!(focused.lines[4].code_line.as_ref().unwrap().line_index, 2);
     }
 
     #[test]

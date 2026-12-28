@@ -36,6 +36,7 @@ pub mod parsing;
 pub mod search;
 pub mod search_engine;
 pub mod settings;
+mod syntax_highlighting;
 pub mod system_command;
 pub mod terminal;
 pub mod terminal_overlay;
