@@ -3,6 +3,7 @@ use std::fmt::Write;
 use std::io::Write as IoWrite;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use crate::vendored::ratatui_image::{Result, picker::cap_parser::Parser};
 use flate2::Compression;
@@ -174,18 +175,48 @@ impl StatefulKitty {
 
         let num_rows = img.height().div_ceil(tile_height);
 
-        for row in 0..num_rows {
-            let y_offset = row * tile_height;
-            let actual_height = tile_height.min(img.height() - y_offset);
+        // Encode rows in parallel. Each tile is an independent zlib encode of a
+        // full-width strip; on image-heavy EPUBs a page is ~70+ tiles and
+        // serial level-9 zlib encoding dominates page-turn latency.
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(num_rows.max(1) as usize);
+        let rows_per_worker = num_rows.div_ceil(workers as u32) as usize;
 
-            // Create a sub-image for this row
-            let row_image = img.crop_imm(0, y_offset, img.width(), actual_height);
+        let encoded_rows: Vec<(u32, String)> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk_start in (0..num_rows).step_by(rows_per_worker) {
+                let chunk_end = (chunk_start + rows_per_worker as u32).min(num_rows);
+                let unique_id = self.unique_id;
+                let is_tmux = self.is_tmux;
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity((chunk_end - chunk_start) as usize);
+                    for row in chunk_start..chunk_end {
+                        let y_offset = row * tile_height;
+                        let actual_height = tile_height.min(img.height() - y_offset);
 
-            // Encode this row with a unique ID based on row number
-            // Safe to use simple addition since we reserved MAX_TILES space
-            let row_id = self.unique_id + row;
-            let encoded = transmit_virtual(&row_image, row_id, self.is_tmux);
+                        // Create a sub-image for this row
+                        let row_image = img.crop_imm(0, y_offset, img.width(), actual_height);
 
+                        // Encode this row with a unique ID based on row number
+                        // Safe to use simple addition since we reserved MAX_TILES space
+                        let row_id = unique_id + row;
+                        let encoded = transmit_virtual(&row_image, row_id, is_tmux);
+
+                        out.push((row, encoded));
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .flatten()
+                .collect()
+        });
+
+        for (row, encoded) in encoded_rows {
             tiled_data.tiles.insert(row, encoded);
         }
 
@@ -315,7 +346,9 @@ fn transmit_virtual(img: &DynamicImage, id: u32, is_tmux: bool) -> String {
     let bytes = img_rgba8.as_raw();
 
     // Compress the image data using zlib
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    // Level 3 instead of `Compression::best()`: encoding is on the page-turn
+    // critical path, and the ~15% larger payload is negligible on a local tty.
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(3));
     encoder.write_all(bytes).unwrap();
     let compressed_bytes = encoder.finish().unwrap();
 
