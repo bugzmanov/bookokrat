@@ -7,6 +7,7 @@ https://github.com/user-attachments/assets/0ebe61c6-4629-4bde-8bd4-50feb9a424a3
 ## Highlights
 
 - EPUB, PDF, and DJVU support in one TUI app
+- Syntax highlighting for EPUB and HTML code blocks labelled with a language, such as `<pre><code class="language-rust">`
 - Split layout: library/TOC on the left, reader on the right
 - Fast PDF/DJVU pipeline with Kitty SHM image transfer in supported terminals
 - Search, bookmarks, jump list history, reading stats

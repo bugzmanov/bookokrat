@@ -9,7 +9,7 @@ pub fn supports_true_color() -> bool {
 }
 
 /// Convert RGB color to nearest 256-color palette index
-fn rgb_to_256color(r: u8, g: u8, b: u8) -> u8 {
+pub(crate) fn rgb_to_256color(r: u8, g: u8, b: u8) -> u8 {
     let avg = (r as u16 + g as u16 + b as u16) / 3;
     let max_diff = r.abs_diff(g).max(r.abs_diff(b)).max(g.abs_diff(b));
 
