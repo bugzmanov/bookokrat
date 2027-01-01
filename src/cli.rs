@@ -29,6 +29,10 @@ pub struct Cli {
     #[arg(long)]
     pub no_images: bool,
 
+    /// Don't write to bookokrat.log
+    #[arg(long)]
+    pub no_log: bool,
+
     /// Open the most recently read book across all libraries
     #[arg(long, short = 'c')]
     pub continue_reading: bool,
