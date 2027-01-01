@@ -106,6 +106,7 @@ bookokrat --watch path/to/book.pdf      # reload the PDF when it changes
 bookokrat path/to/book.djvu
 bookokrat path/to/book.epub --zen-mode
 bookokrat path/to/book.epub --no-images   # text only; PDF and DJVU can't be opened
+bookokrat path/to/book.epub --no-log      # disable file logging for this run
 ```
 
 Press `?` inside the app to open the built-in help.

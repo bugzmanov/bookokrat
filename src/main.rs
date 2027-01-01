@@ -240,7 +240,6 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
     let lib_paths = library::resolve_library_paths(&library_dir);
-    let log_path = library::resolve_log_path();
 
     // Run migration before logging is initialized (prints to stdout)
     if !args.test_mode
@@ -250,22 +249,22 @@ fn main() -> Result<()> {
         eprintln!("Warning: migration failed: {e}");
     }
 
-    // Initialize logging with html5ever DEBUG logs filtered out
-    let log_file = match log_path {
-        Ok(ref p) => OpenOptions::new().create(true).append(true).open(p)?,
-        Err(_) => OpenOptions::new()
+    if !args.no_log {
+        let log_path =
+            library::resolve_log_path().unwrap_or_else(|_| PathBuf::from("bookokrat.log"));
+        let log_file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open("bookokrat.log")?,
-    };
-    WriteLogger::init(
-        LevelFilter::Debug,
-        simplelog::ConfigBuilder::new()
-            .set_max_level(LevelFilter::Debug)
-            .add_filter_ignore_str("html5ever")
-            .build(),
-        log_file,
-    )?;
+            .open(log_path)?;
+        WriteLogger::init(
+            LevelFilter::Debug,
+            simplelog::ConfigBuilder::new()
+                .set_max_level(LevelFilter::Debug)
+                .add_filter_ignore_str("html5ever")
+                .build(),
+            log_file,
+        )?;
+    }
 
     if let Err(ref e) = lib_paths {
         warn!("Failed to resolve XDG library paths, falling back to CWD: {e}");
